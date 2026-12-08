@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.py[cod]
+models/*.pt
+models/*.task
+models/*.pkl
+data/raw_sequences/*
+data/sample_videos/*
+!data/raw_sequences/.gitkeep
+!data/sample_videos/.gitkeep
+!models/.gitkeep

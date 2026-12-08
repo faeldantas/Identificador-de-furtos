@@ -1,0 +1,10 @@
+# Fase 1: Captura de câmera, pontos da mão (MediaPipe Tasks) e cálculos geométricos
+# Nota: o mediapipe 1.3+ já utiliza opencv-contrib-python
+opencv-contrib-python>=5.0.0
+mediapipe>=1.3.0
+numpy>=2.0.0
+
+# Fase 2 e 3 (instalaremos nos próximos passos):
+# ultralytics
+# scikit-learn
+# torch
