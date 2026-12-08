@@ -90,6 +90,7 @@ def draw_hand_overlay(
     frame: np.ndarray,
     hand: DetectedHand,
     state_result: HandStateResult,
+    custom_label: str | None = None,
 ) -> np.ndarray:
     """Desenha as conexões dos 21 pontos, caixa delimitadora e rótulo de estado da mão."""
     accent = color_for_hand_state(state_result.state)
@@ -107,11 +108,15 @@ def draw_hand_overlay(
         cv2.circle(frame, (int(x), int(y)), radius + 2, accent, -1, cv2.LINE_AA)
         cv2.circle(frame, (int(x), int(y)), radius - 1, COLOR_WHITE, -1, cv2.LINE_AA)
 
-    # 3. Caixa delimitadora e etiqueta com estado + contagem de dedos esticados
+    # 3. Caixa delimitadora e etiqueta com estado
     x1, y1, x2, y2 = hand.bbox
     cv2.rectangle(frame, (x1, y1), (x2, y2), accent, 2, cv2.LINE_AA)
 
-    label = f"{state_result.state} ({state_result.open_fingers_count}/5 dedos)"
+    label = (
+        custom_label
+        if custom_label is not None
+        else f"{state_result.state} ({state_result.open_fingers_count}/5 dedos)"
+    )
     (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.62, 2)
     label_y2 = max(y1, th + 68)
     label_y1 = label_y2 - th - 14
