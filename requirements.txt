@@ -1,9 +1,7 @@
-# Fase 1: Captura de câmera, pontos da mão (MediaPipe Tasks), geometria e ML
+# Fase 1 e 2: Câmera, Mãos/Corpo (MediaPipe Tasks), ML e Detecção/Tracking de Objetos (YOLO)
 opencv-contrib-python>=5.0.0
 mediapipe>=1.3.0
 numpy>=2.0.0
 scikit-learn>=1.5.0
-
-# Fase 2 e 3 (instalaremos nos próximos passos):
-# ultralytics
-# torch
+ultralytics>=8.3.0
+lap>=0.5.12

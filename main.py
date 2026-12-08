@@ -1,23 +1,41 @@
-"""Ponto de entrada do Identificador de Furtos (Passos 2 e 3: Geometria + Modelo ML)."""
+"""Ponto de entrada do Identificador de Furtos (Passo 5 Completo).
+
+Combina:
+- MediaPipe Pose (tronco, mãos e zonas dinâmicas de bolso)
+- YOLO11 + ByteTrack (detecção e rastreamento persistente de objetos portáteis)
+- Motor Espaço-Temporal (PocketTheftPredictor) + Rede Neural PyTorch GRU opcional
+- Tecla [H]: Alterna para o modo Mão Aberta / Fechada (Passos 2 e 3)
+- Tecla [R]: Reseta alertas e contador de eventos
+"""
 
 from __future__ import annotations
 
 import argparse
 import sys
 from pathlib import Path
+from typing import Set, Tuple
 
 import cv2
 
 from src.camera import WebcamStream
 from src.detectors.hand_detector import HandDetector
+from src.detectors.object_tracker import ObjectTracker
+from src.detectors.pose_detector import PoseDetector
 from src.logic.hand_ml import HandMLClassifier
 from src.logic.hand_state import HandStateResult, HandStateSmoother, classify_hand_landmarks
+from src.logic.pocket_gru import PocketGRUInference
+from src.logic.pocket_predictor import PocketTheftPredictor, compute_torso_scale
 from src.utils.drawing import (
-    COLOR_BG,
     COLOR_MUTED,
+    COLOR_YELLOW,
     color_for_hand_state,
+    color_for_risk,
+    draw_body_and_pockets,
+    draw_footer,
     draw_hand_overlay,
     draw_hud,
+    draw_risk_panel,
+    draw_tracked_object,
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -27,19 +45,19 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Identificador de Furtos com Visao Computacional"
     )
-    parser.add_argument(
-        "--camera",
-        type=int,
-        default=0,
-        help="Indice da webcam (padrao: 0). Use 1 se tiver mais de uma camera.",
-    )
+    parser.add_argument("--camera", type=int, default=0, help="Indice da webcam (padrao: 0)")
     parser.add_argument("--width", type=int, default=1280, help="Largura alvo do video")
     parser.add_argument("--height", type=int, default=720, help="Altura alvo do video")
     parser.add_argument(
-        "--max-hands",
-        type=int,
-        default=2,
-        help="Numero maximo de maos rastreadas simultaneamente",
+        "--mode",
+        choices=("pocket", "hand"),
+        default="pocket",
+        help="Modo inicial: 'pocket' (Passo 5: Previsao de Furto no Bolso) ou 'hand' (Passos 2/3)",
+    )
+    parser.add_argument(
+        "--all-objects",
+        action="store_true",
+        help="Rastreia todas as classes do COCO (exceto pessoa), nao apenas objetos portateis",
     )
     parser.add_argument(
         "--no-mirror",
@@ -49,48 +67,41 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def draw_mode_footer(frame, has_ml: bool, use_ml: bool) -> None:
-    """Exibe no rodapé qual motor está ativo (ML vs Geométrico) e como alternar."""
-    h, w = frame.shape[:2]
-    overlay = frame.copy()
-    cv2.rectangle(overlay, (0, h - 38), (w, h), COLOR_BG, -1)
-    cv2.addWeighted(overlay, 0.72, frame, 0.28, 0, frame)
-
-    if has_ml:
-        mode_name = "MODELO TREINADO (RandomForest)" if use_ml else "REGRA GEOMETRICA"
-        msg = f"Modo ativo: {mode_name}   |   Pressione [M] para alternar ML <-> Geometrico"
-    else:
-        msg = (
-            "Modo ativo: REGRA GEOMETRICA   |   "
-            "Para ativar o ML: rode collect_hand_data.py e train_hand_model.py"
-        )
-    cv2.putText(
-        frame, msg, (16, h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.52, COLOR_MUTED, 1, cv2.LINE_AA
-    )
-
-
 def main() -> int:
     args = parse_args()
-    window_name = "Identificador de Furtos - Mao Aberta / Fechada (GEO + ML)"
+    window_name = "Identificador de Furtos - Visao Computacional (Passo 5)"
+
     hand_model_path = PROJECT_ROOT / "models" / "hand_landmarker.task"
-    ml_model_path = PROJECT_ROOT / "models" / "hand_classifier.joblib"
+    pose_model_path = PROJECT_ROOT / "models" / "pose_landmarker_lite.task"
+    yolo_model_path = PROJECT_ROOT / "models" / "yolo11n.pt"
+    ml_hand_path = PROJECT_ROOT / "models" / "hand_classifier.joblib"
+    gru_pocket_path = PROJECT_ROOT / "models" / "pocket_gru.pt"
+
+    print("Carregando modelos de Visao Computacional e Predicao Temporal...")
 
     ml_classifier: HandMLClassifier | None = None
-    if ml_model_path.exists():
-        ml_classifier = HandMLClassifier(ml_model_path)
-        print(f"Modelo ML carregado de: {ml_model_path}")
-    else:
-        print(
-            "Nota: modelo ML ainda nao treinado (usando Regra Geometrica). "
-            "Use collect_hand_data.py e train_hand_model.py para treinar o seu!"
-        )
+    if ml_hand_path.exists():
+        ml_classifier = HandMLClassifier(ml_hand_path)
 
-    use_ml = ml_classifier is not None
-    smoother = HandStateSmoother(window_size=5)
+    gru_predictor: PocketGRUInference | None = None
+    if gru_pocket_path.exists():
+        gru_predictor = PocketGRUInference(gru_pocket_path)
+        print(f"Rede Neural Temporal (PyTorch GRU) carregada de: {gru_pocket_path}")
+
+    use_ml_hand = ml_classifier is not None
+    hand_smoother = HandStateSmoother(window_size=5)
+    pocket_predictor = PocketTheftPredictor()
+    current_mode = args.mode
+
+    object_tracker = ObjectTracker(
+        model_path=yolo_model_path,
+        only_portable=not args.all_objects,
+    )
 
     try:
         with (
-            HandDetector(model_path=hand_model_path, max_hands=args.max_hands) as hand_detector,
+            PoseDetector(model_path=pose_model_path) as pose_detector,
+            HandDetector(model_path=hand_model_path, max_hands=2) as hand_detector,
             WebcamStream(
                 camera_index=args.camera,
                 width=args.width,
@@ -99,7 +110,9 @@ def main() -> int:
             ) as stream,
         ):
             w, h = stream.resolution
-            print(f"Camera {args.camera} conectada ({w}x{h}). Pressione 'Q' ou 'ESC' para sair.")
+            print(
+                f"Sistema ativo ({w}x{h})! Segure um objeto, coloque no bolso e tire a mao vazia."
+            )
             first_frame = True
 
             while True:
@@ -108,41 +121,123 @@ def main() -> int:
                     print("Aviso: falha ao capturar frame da camera.")
                     break
 
-                hands = hand_detector.detect(frame)
-                smoother.reset_missing(len(hands))
+                if current_mode == "pocket":
+                    body = pose_detector.detect(frame)
+                    objects = object_tracker.track(frame)
 
-                tag = "[ML]" if (use_ml and ml_classifier is not None) else "[GEO]"
-                hud_text = f"{tag} MOSTRE A MAO PARA A CAMERA"
-                hud_color = COLOR_MUTED
+                    # 1. Atualiza predição temporal de ocultação no bolso
+                    pred = pocket_predictor.update(body, objects)
+                    gru_prob = (
+                        gru_predictor.predict_proba(pocket_predictor.feature_window)
+                        if gru_predictor is not None
+                        else None
+                    )
 
-                for idx, hand in enumerate(hands):
-                    geo_state = classify_hand_landmarks(hand.landmarks_px)
+                    # 2. Desenha bolsos, corpo e objetos
+                    active_pockets: Set[str] = set()
+                    grab_radius = (
+                        max(55.0, compute_torso_scale(body) * 0.48)
+                        if body is not None
+                        else 65.0
+                    )
 
-                    if use_ml and ml_classifier is not None:
-                        pred = ml_classifier.predict(hand.landmarks_px)
-                        raw_res = HandStateResult(
-                            state=pred.state,
-                            open_fingers_count=geo_state.open_fingers_count,
-                            fingers_open=geo_state.fingers_open,
+                    if body is not None:
+                        for hand in body.hands:
+                            if hand.visible:
+                                for pocket in body.pockets:
+                                    if pocket.contains_point(hand.center_px, margin=14):
+                                        active_pockets.add(pocket.name)
+
+                    for obj in objects:
+                        holder_pt: Tuple[int, int] | None = None
+                        in_pocket = False
+                        if body is not None:
+                            best_d = grab_radius
+                            for hand in body.hands:
+                                if hand.visible:
+                                    d = obj.distance_to_point(hand.center_px)
+                                    if d <= best_d:
+                                        best_d = d
+                                        holder_pt = hand.center_px
+                            for pocket in body.pockets:
+                                if pocket.contains_point(obj.center, margin=15):
+                                    in_pocket = True
+                                    active_pockets.add(pocket.name)
+
+                        draw_tracked_object(
+                            frame,
+                            obj,
+                            is_held=holder_pt is not None,
+                            in_pocket=in_pocket,
+                            holder_pt=holder_pt,
                         )
-                        smoothed = smoother.update(idx, raw_res)
-                        box_label = f"[ML] {smoothed.state} ({pred.confidence * 100:.0f}%)"
+
+                    if body is not None:
+                        draw_body_and_pockets(frame, body, active_pockets=active_pockets)
+
+                    effective_risk = (
+                        max(pred.risk_score, gru_prob)
+                        if gru_prob is not None
+                        else pred.risk_score
+                    )
+                    draw_hud(
+                        frame,
+                        fps=stream.fps,
+                        status_text=pred.summary_text,
+                        status_color=color_for_risk(effective_risk),
+                    )
+                    draw_risk_panel(frame, pred, gru_prob=gru_prob)
+
+                    if body is not None and not body.pockets_in_frame:
+                        draw_footer(
+                            frame,
+                            "DICA: Afaste-se um pouco ou incline a webcam para mostrar seus bolsos!  |  [R] Resetar  |  [H] Modo Mao",
+                            color=COLOR_YELLOW,
+                        )
                     else:
-                        smoothed = smoother.update(idx, geo_state)
-                        box_label = (
-                            f"[GEO] {smoothed.state} ({smoothed.open_fingers_count}/5 dedos)"
+                        draw_footer(
+                            frame,
+                            "Passo 5: Coloque um objeto no bolso para testar a previsao  |  [R] Limpar Alertas  |  [H] Modo Mao",
                         )
 
-                    draw_hand_overlay(frame, hand, smoothed, custom_label=box_label)
+                else:
+                    # Modo Passos 2 e 3: Mão Aberta vs. Mão Fechada
+                    hands = hand_detector.detect(frame)
+                    hand_smoother.reset_missing(len(hands))
 
-                    if idx == 0:
-                        hud_text = box_label
-                        hud_color = color_for_hand_state(smoothed.state)
+                    tag = "[ML]" if (use_ml_hand and ml_classifier is not None) else "[GEO]"
+                    hud_text = f"{tag} MOSTRE A MAO PARA A CAMERA"
+                    hud_color = COLOR_MUTED
 
-                draw_hud(frame, fps=stream.fps, status_text=hud_text, status_color=hud_color)
-                draw_mode_footer(frame, has_ml=ml_classifier is not None, use_ml=use_ml)
+                    for idx, hand in enumerate(hands):
+                        geo_state = classify_hand_landmarks(hand.landmarks_px)
+                        if use_ml_hand and ml_classifier is not None:
+                            ml_pred = ml_classifier.predict(hand.landmarks_px)
+                            raw_res = HandStateResult(
+                                state=ml_pred.state,
+                                open_fingers_count=geo_state.open_fingers_count,
+                                fingers_open=geo_state.fingers_open,
+                            )
+                            smoothed = hand_smoother.update(idx, raw_res)
+                            box_label = f"[ML] {smoothed.state} ({ml_pred.confidence * 100:.0f}%)"
+                        else:
+                            smoothed = hand_smoother.update(idx, geo_state)
+                            box_label = (
+                                f"[GEO] {smoothed.state} ({smoothed.open_fingers_count}/5 dedos)"
+                            )
+
+                        draw_hand_overlay(frame, hand, smoothed, custom_label=box_label)
+                        if idx == 0:
+                            hud_text = box_label
+                            hud_color = color_for_hand_state(smoothed.state)
+
+                    draw_hud(frame, fps=stream.fps, status_text=hud_text, status_color=hud_color)
+                    draw_footer(
+                        frame,
+                        "Modo Mao (Passos 2/3)  |  [M] Alternar ML/GEO  |  [H] Voltar ao Detector de Furto (Passo 5)",
+                    )
+
                 cv2.imshow(window_name, frame)
-
                 if first_frame:
                     cv2.setWindowProperty(window_name, cv2.WND_PROP_TOPMOST, 1)
                     cv2.setWindowProperty(window_name, cv2.WND_PROP_TOPMOST, 0)
@@ -151,9 +246,18 @@ def main() -> int:
                 key = cv2.waitKey(1) & 0xFF
                 if key in (ord("q"), ord("Q"), 27):
                     break
-                elif key in (ord("m"), ord("M")) and ml_classifier is not None:
-                    use_ml = not use_ml
-                    smoother.reset_missing(0)
+                elif key in (ord("r"), ord("R")):
+                    pocket_predictor.reset()
+                elif key in (ord("h"), ord("H")):
+                    current_mode = "hand" if current_mode == "pocket" else "pocket"
+                    hand_smoother.reset_missing(0)
+                elif (
+                    current_mode == "hand"
+                    and key in (ord("m"), ord("M"))
+                    and ml_classifier is not None
+                ):
+                    use_ml_hand = not use_ml_hand
+                    hand_smoother.reset_missing(0)
 
                 if cv2.getWindowProperty(window_name, cv2.WND_PROP_VISIBLE) < 1:
                     break
