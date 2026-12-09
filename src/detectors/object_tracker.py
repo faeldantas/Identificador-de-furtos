@@ -11,6 +11,8 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
+import threading
+import time
 from typing import Deque, Dict, List, Set, Tuple
 
 import numpy as np
@@ -306,3 +308,76 @@ class ObjectTracker:
         self._class_smoother.prune(self._frame_counter)
         self._last_tracked = tracked
         return tracked
+
+
+class AsyncObjectTracker:
+    """Executa o ObjectTracker (GPU YOLO) em thread paralela ao MediaPipe (CPU).
+
+    Permite que a captura de vídeo, o MediaPipe Pose/Hands na CPU e a renderização na tela
+    rodem na taxa máxima da webcam (~30 FPS) sem ficarem bloqueados esperando a GPU terminar.
+    """
+
+    def __init__(self, tracker: ObjectTracker) -> None:
+        self.tracker = tracker
+        self._lock = threading.Lock()
+        self._work_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._pending_frame: np.ndarray | None = None
+        self._latest_results: List[TrackedObject] = []
+        self.yolo_fps: float = 0.0
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> "AsyncObjectTracker":
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._worker_loop, name="AsyncYOLOWorker", daemon=True
+        )
+        self._thread.start()
+        return self
+
+    def _worker_loop(self) -> None:
+        prev = time.perf_counter()
+        while not self._stop_event.is_set():
+            self._work_event.wait(timeout=0.5)
+            self._work_event.clear()
+            if self._stop_event.is_set():
+                break
+
+            with self._lock:
+                frame = self._pending_frame
+                self._pending_frame = None
+
+            if frame is None:
+                continue
+
+            results = self.tracker.track(frame)
+            now = time.perf_counter()
+            dt = now - prev
+            prev = now
+            if dt > 0:
+                inst = 1.0 / dt
+                self.yolo_fps = inst if self.yolo_fps == 0.0 else (0.85 * self.yolo_fps + 0.15 * inst)
+
+            with self._lock:
+                self._latest_results = results
+
+    def track(self, frame_bgr: np.ndarray) -> List[TrackedObject]:
+        """Envia o frame atual para a GPU sem bloquear e devolve a detecção mais recente."""
+        with self._lock:
+            self._pending_frame = frame_bgr.copy()
+            current = list(self._latest_results)
+        self._work_event.set()
+        return current
+
+    def close(self) -> None:
+        self._stop_event.set()
+        self._work_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        self._thread = None
+
+    def __enter__(self) -> "AsyncObjectTracker":
+        return self.start()
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()

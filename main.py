@@ -18,7 +18,7 @@ import cv2
 
 from src.camera import WebcamStream
 from src.detectors.hand_detector import HandDetector
-from src.detectors.object_tracker import ObjectTracker
+from src.detectors.object_tracker import AsyncObjectTracker, ObjectTracker
 from src.detectors.pose_detector import PoseDetector, enrich_body_with_hand_landmarks
 from src.logic.hand_ml import HandMLClassifier
 from src.logic.hand_state import HandStateResult, HandStateSmoother, classify_hand_landmarks
@@ -96,6 +96,11 @@ def parse_args() -> argparse.Namespace:
         help="Desativa os 21 pontos dos dedos (HandLandmarker) dentro do modo de furto",
     )
     parser.add_argument(
+        "--sync",
+        action="store_true",
+        help="Desativa a pipeline multi-thread assincrona (forca modo sequencial)",
+    )
+    parser.add_argument(
         "--alert-personal",
         action="store_true",
         help="Se ativado, tambem alerta para itens pessoais (Celular/Carteira/Chaves)",
@@ -164,6 +169,12 @@ def main() -> int:
         f"Frame skipping: 1 a cada {object_tracker.detect_every} frame(s)"
     )
 
+    async_tracker: AsyncObjectTracker | None = (
+        None if args.sync else AsyncObjectTracker(object_tracker).start()
+    )
+    if async_tracker is not None:
+        print("Pipeline Assincrona ATIVA (Webcam + CPU MediaPipe + GPU YOLO em threads paralelas).")
+
     try:
         with (
             PoseDetector(model_path=pose_model_path) as pose_detector,
@@ -173,6 +184,7 @@ def main() -> int:
                 width=args.width,
                 height=args.height,
                 mirror=not args.no_mirror,
+                threaded=not args.sync,
             ) as stream,
         ):
             w, h = stream.resolution
@@ -189,8 +201,12 @@ def main() -> int:
                     break
 
                 if current_mode == "pocket":
+                    objects = (
+                        async_tracker.track(frame)
+                        if async_tracker is not None
+                        else object_tracker.track(frame)
+                    )
                     body = pose_detector.detect(frame)
-                    objects = object_tracker.track(frame)
 
                     # Integra os 21 pontos dos dedos (aberta/fechada) ao corpo para aumentar a precisão
                     if body is not None and not args.no_fingers:
@@ -343,6 +359,8 @@ def main() -> int:
         print(f"\n[ERRO] {err}", file=sys.stderr)
         return 1
     finally:
+        if async_tracker is not None:
+            async_tracker.close()
         cv2.destroyAllWindows()
 
     print("Aplicacao encerrada.")
