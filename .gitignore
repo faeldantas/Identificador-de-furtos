@@ -4,6 +4,7 @@ __pycache__/
 models/*.pt
 models/*.task
 models/*.pkl
+models/*.joblib
 data/raw_sequences/*
 data/sample_videos/*
 !data/raw_sequences/.gitkeep
