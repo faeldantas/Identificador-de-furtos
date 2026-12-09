@@ -1,11 +1,10 @@
-"""Ponto de entrada do Identificador de Furtos (Passo 5 Completo).
+"""Ponto de entrada do Identificador de Furtos (Passo 5 — v2 Supermercado).
 
 Combina:
-- MediaPipe Pose (tronco, mãos e zonas dinâmicas de bolso)
-- YOLO11 + ByteTrack (detecção e rastreamento persistente de objetos portáteis)
-- Motor Espaço-Temporal (PocketTheftPredictor) + Rede Neural PyTorch GRU opcional
-- Tecla [H]: Alterna para o modo Mão Aberta / Fechada (Passos 2 e 3)
-- Tecla [R]: Reseta alertas e contador de eventos
+- MediaPipe Pose (tronco, dedos/mãos e zonas dinâmicas de bolso)
+- YOLO11s (640px) + ByteTrack (rastreamento persistente de objetos portáteis)
+- Regra de Itens Pessoais (Celular, Carteira, Chaves ignorados; demais objetos monitorados)
+- Motor Espaço-Temporal (contato por dedos/caixa + retorno da mão vazia) + PyTorch GRU (60 frames)
 """
 
 from __future__ import annotations
@@ -24,9 +23,16 @@ from src.detectors.pose_detector import PoseDetector
 from src.logic.hand_ml import HandMLClassifier
 from src.logic.hand_state import HandStateResult, HandStateSmoother, classify_hand_landmarks
 from src.logic.pocket_gru import PocketGRUInference
-from src.logic.pocket_predictor import PocketTheftPredictor, compute_torso_scale
+from src.logic.pocket_predictor import (
+    DEFAULT_SEQ_LEN,
+    PocketTheftPredictor,
+    compute_torso_scale,
+    hand_distance_to_object,
+    hand_interacts_with_pocket,
+)
 from src.utils.drawing import (
     COLOR_MUTED,
+    COLOR_PERSONAL,
     COLOR_YELLOW,
     color_for_hand_state,
     color_for_risk,
@@ -52,7 +58,24 @@ def parse_args() -> argparse.Namespace:
         "--mode",
         choices=("pocket", "hand"),
         default="pocket",
-        help="Modo inicial: 'pocket' (Passo 5: Previsao de Furto no Bolso) ou 'hand' (Passos 2/3)",
+        help="Modo inicial: 'pocket' (Detector de Furto) ou 'hand' (Mao Aberta/Fechada)",
+    )
+    parser.add_argument(
+        "--yolo-model",
+        type=str,
+        default=str(PROJECT_ROOT / "models" / "yolo11s.pt"),
+        help="Pesos YOLO (padrao: models/yolo11s.pt)",
+    )
+    parser.add_argument(
+        "--yolo-size",
+        type=int,
+        default=640,
+        help="Resolucao de inferencia do YOLO (padrao: 640)",
+    )
+    parser.add_argument(
+        "--alert-personal",
+        action="store_true",
+        help="Se ativado, tambem alerta para itens pessoais (Celular/Carteira/Chaves)",
     )
     parser.add_argument(
         "--all-objects",
@@ -69,32 +92,37 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    window_name = "Identificador de Furtos - Visao Computacional (Passo 5)"
+    window_name = "Identificador de Furtos - Supermercado (YOLO11s 640px)"
 
     hand_model_path = PROJECT_ROOT / "models" / "hand_landmarker.task"
     pose_model_path = PROJECT_ROOT / "models" / "pose_landmarker_lite.task"
-    yolo_model_path = PROJECT_ROOT / "models" / "yolo11n.pt"
     ml_hand_path = PROJECT_ROOT / "models" / "hand_classifier.joblib"
     gru_pocket_path = PROJECT_ROOT / "models" / "pocket_gru.pt"
 
-    print("Carregando modelos de Visao Computacional e Predicao Temporal...")
+    print(f"Carregando modelos (MediaPipe Pose + {Path(args.yolo_model).name} @ {args.yolo_size}px)...")
 
     ml_classifier: HandMLClassifier | None = None
     if ml_hand_path.exists():
         ml_classifier = HandMLClassifier(ml_hand_path)
 
     gru_predictor: PocketGRUInference | None = None
+    seq_len = DEFAULT_SEQ_LEN
     if gru_pocket_path.exists():
         gru_predictor = PocketGRUInference(gru_pocket_path)
-        print(f"Rede Neural Temporal (PyTorch GRU) carregada de: {gru_pocket_path}")
+        seq_len = gru_predictor.seq_len
+        print(f"Rede Neural Temporal (PyTorch GRU, {seq_len} frames) carregada.")
 
     use_ml_hand = ml_classifier is not None
     hand_smoother = HandStateSmoother(window_size=5)
-    pocket_predictor = PocketTheftPredictor()
+    pocket_predictor = PocketTheftPredictor(
+        sequence_len=seq_len,
+        ignore_personal=not args.alert_personal,
+    )
     current_mode = args.mode
 
     object_tracker = ObjectTracker(
-        model_path=yolo_model_path,
+        model_path=args.yolo_model,
+        imgsz=args.yolo_size,
         only_portable=not args.all_objects,
     )
 
@@ -111,7 +139,8 @@ def main() -> int:
         ):
             w, h = stream.resolution
             print(
-                f"Sistema ativo ({w}x{h})! Segure um objeto, coloque no bolso e tire a mao vazia."
+                f"Sistema ativo ({w}x{h})! Itens pessoais (Celular/Carteira/Chaves) sao ignorados; "
+                "outros objetos no bolso geram alerta quando a mao retorna vazia."
             )
             first_frame = True
 
@@ -125,7 +154,6 @@ def main() -> int:
                     body = pose_detector.detect(frame)
                     objects = object_tracker.track(frame)
 
-                    # 1. Atualiza predição temporal de ocultação no bolso
                     pred = pocket_predictor.update(body, objects)
                     gru_prob = (
                         gru_predictor.predict_proba(pocket_predictor.feature_window)
@@ -133,20 +161,12 @@ def main() -> int:
                         else None
                     )
 
-                    # 2. Desenha bolsos, corpo e objetos
                     active_pockets: Set[str] = set()
                     grab_radius = (
-                        max(55.0, compute_torso_scale(body) * 0.48)
+                        max(60.0, compute_torso_scale(body) * 0.50)
                         if body is not None
                         else 65.0
                     )
-
-                    if body is not None:
-                        for hand in body.hands:
-                            if hand.visible:
-                                for pocket in body.pockets:
-                                    if pocket.contains_point(hand.center_px, margin=14):
-                                        active_pockets.add(pocket.name)
 
                     for obj in objects:
                         holder_pt: Tuple[int, int] | None = None
@@ -155,12 +175,12 @@ def main() -> int:
                             best_d = grab_radius
                             for hand in body.hands:
                                 if hand.visible:
-                                    d = obj.distance_to_point(hand.center_px)
+                                    d = hand_distance_to_object(hand, obj)
                                     if d <= best_d:
                                         best_d = d
                                         holder_pt = hand.center_px
                             for pocket in body.pockets:
-                                if pocket.contains_point(obj.center, margin=15):
+                                if pocket.intersects_bbox(obj.bbox, margin=22):
                                     in_pocket = True
                                     active_pockets.add(pocket.name)
 
@@ -173,6 +193,11 @@ def main() -> int:
                         )
 
                     if body is not None:
+                        for hand in body.hands:
+                            if hand.visible:
+                                for pocket in body.pockets:
+                                    if hand_interacts_with_pocket(hand, pocket):
+                                        active_pockets.add(pocket.name)
                         draw_body_and_pockets(frame, body, active_pockets=active_pockets)
 
                     effective_risk = (
@@ -180,28 +205,32 @@ def main() -> int:
                         if gru_prob is not None
                         else pred.risk_score
                     )
+                    hud_color = (
+                        COLOR_PERSONAL
+                        if pred.stage == "ITEM_PESSOAL"
+                        else color_for_risk(effective_risk)
+                    )
                     draw_hud(
                         frame,
                         fps=stream.fps,
                         status_text=pred.summary_text,
-                        status_color=color_for_risk(effective_risk),
+                        status_color=hud_color,
                     )
                     draw_risk_panel(frame, pred, gru_prob=gru_prob)
 
                     if body is not None and not body.pockets_in_frame:
                         draw_footer(
                             frame,
-                            "DICA: Afaste-se um pouco ou incline a webcam para mostrar seus bolsos!  |  [R] Resetar  |  [H] Modo Mao",
+                            "DICA: Afaste-se ou incline a webcam para mostrar seus bolsos!  |  [R] Resetar  |  [H] Modo Mao",
                             color=COLOR_YELLOW,
                         )
                     else:
                         draw_footer(
                             frame,
-                            "Passo 5: Coloque um objeto no bolso para testar a previsao  |  [R] Limpar Alertas  |  [H] Modo Mao",
+                            "Supermercado (YOLO11s 640px): Pessoais ignorados; outros objetos -> alerta ao retornar mao vazia  |  [R] Reset  |  [H] Mao",
                         )
 
                 else:
-                    # Modo Passos 2 e 3: Mão Aberta vs. Mão Fechada
                     hands = hand_detector.detect(frame)
                     hand_smoother.reset_missing(len(hands))
 
@@ -234,7 +263,7 @@ def main() -> int:
                     draw_hud(frame, fps=stream.fps, status_text=hud_text, status_color=hud_color)
                     draw_footer(
                         frame,
-                        "Modo Mao (Passos 2/3)  |  [M] Alternar ML/GEO  |  [H] Voltar ao Detector de Furto (Passo 5)",
+                        "Modo Mao (Passos 2/3)  |  [M] Alternar ML/GEO  |  [H] Voltar ao Detector de Furto",
                     )
 
                 cv2.imshow(window_name, frame)

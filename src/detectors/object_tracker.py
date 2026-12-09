@@ -1,10 +1,14 @@
-"""Detecção e rastreamento (Object Tracking) de objetos portáteis usando YOLO + ByteTrack."""
+"""Detecção e rastreamento (Object Tracking) de objetos portáteis usando YOLO11s + ByteTrack.
+
+Inclui classificação de itens pessoais (ex.: Celular, Carteira, Chaves) que NÃO devem
+gerar alerta de furto em ambiente de supermercado, alertando para qualquer outro objeto.
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Set, Tuple
 
 import numpy as np
 from ultralytics import YOLO
@@ -43,6 +47,11 @@ PORTABLE_COCO_CLASSES: Dict[int, str] = {
     79: "Escova",
 }
 
+# Itens pessoais permitidos no bolso (não disparam alerta de furto em supermercado).
+# "Carteira" e "Chaves" já ficam pré-configurados para as próximas fases (YOLO-World / Fine-tuning).
+PERSONAL_ITEM_LABELS: Set[str] = {"Celular", "Carteira", "Chaves"}
+PERSONAL_COCO_CLASS_IDS: Set[int] = {67}  # 67 = cell phone no COCO
+
 
 @dataclass
 class TrackedObject:
@@ -53,6 +62,7 @@ class TrackedObject:
     label: str
     confidence: float
     bbox: Tuple[int, int, int, int]  # (x1, y1, x2, y2)
+    is_personal: bool = False
 
     @property
     def center(self) -> Tuple[int, int]:
@@ -69,14 +79,15 @@ class TrackedObject:
 
 
 class ObjectTracker:
-    """Executa YOLO com rastreamento ByteTrack mantendo o ID de cada objeto na cena."""
+    """Executa YOLO11s (640px) com rastreamento ByteTrack mantendo o ID de cada objeto na cena."""
 
     def __init__(
         self,
-        model_path: str | Path = "models/yolo11n.pt",
-        conf_threshold: float = 0.32,
-        imgsz: int = 480,
+        model_path: str | Path = "models/yolo11s.pt",
+        conf_threshold: float = 0.28,
+        imgsz: int = 640,
         only_portable: bool = True,
+        personal_labels: Set[str] | None = None,
     ) -> None:
         resolved = Path(model_path)
         resolved.parent.mkdir(parents=True, exist_ok=True)
@@ -84,6 +95,9 @@ class ObjectTracker:
         self.conf_threshold = conf_threshold
         self.imgsz = imgsz
         self.only_portable = only_portable
+        self.personal_labels: Set[str] = (
+            set(personal_labels) if personal_labels is not None else set(PERSONAL_ITEM_LABELS)
+        )
         self._allowed_classes: List[int] | None = (
             sorted(PORTABLE_COCO_CLASSES.keys()) if only_portable else None
         )
@@ -121,12 +135,14 @@ class ObjectTracker:
         for i in range(len(xyxy_arr)):
             cls_id = int(cls_arr[i])
             if not self.only_portable and cls_id == 0:
-                # Mesmo com --all-objects, ignora a classe 0 (pessoa)
                 continue
 
             x1, y1, x2, y2 = (int(v) for v in xyxy_arr[i])
             label = PORTABLE_COCO_CLASSES.get(
                 cls_id, str(names_map.get(cls_id, f"Obj_{cls_id}"))
+            )
+            is_personal = (cls_id in PERSONAL_COCO_CLASS_IDS) or (
+                label in self.personal_labels
             )
 
             tracked.append(
@@ -136,6 +152,7 @@ class ObjectTracker:
                     label=label,
                     confidence=float(conf_arr[i]),
                     bbox=(x1, y1, x2, y2),
+                    is_personal=is_personal,
                 )
             )
 

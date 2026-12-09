@@ -42,6 +42,17 @@ class PocketZone:
         x1, y1, x2, y2 = self.bbox
         return (x1 - margin) <= x <= (x2 + margin) and (y1 - margin) <= y <= (y2 + margin)
 
+    def intersects_bbox(self, other: Tuple[int, int, int, int], margin: int = 0) -> bool:
+        """Retorna True se a caixa de um objeto tocar ou sobrepor a zona do bolso."""
+        ox1, oy1, ox2, oy2 = other
+        x1, y1, x2, y2 = self.bbox
+        return not (
+            ox2 < (x1 - margin)
+            or ox1 > (x2 + margin)
+            or oy2 < (y1 - margin)
+            or oy1 > (y2 + margin)
+        )
+
     @property
     def center(self) -> Tuple[int, int]:
         x1, y1, x2, y2 = self.bbox
@@ -50,12 +61,18 @@ class PocketZone:
 
 @dataclass
 class HandAnchor:
-    """Posição estimada da palma/mão a partir da Pose corporal."""
+    """Posição estimada da palma, pulso e pontas dos dedos a partir da Pose corporal."""
 
     name: str  # "MAO ESQ" ou "MAO DIR" (referente à tela)
     center_px: Tuple[int, int]
     wrist_px: Tuple[int, int]
     visible: bool
+    finger_pts: Tuple[Tuple[int, int], ...] = ()
+
+    @property
+    def all_points(self) -> Tuple[Tuple[int, int], ...]:
+        """Todos os pontos disponíveis da mão (palma, pulso e dedos) para checar contato."""
+        return (self.center_px, self.wrist_px) + self.finger_pts
 
 
 @dataclass
@@ -157,24 +174,31 @@ class PoseDetector:
             name = "BOLSO ESQ" if idx == 0 else "BOLSO DIR"
             pockets.append(PocketZone(name=name, bbox=(x1, y1, x2, y2)))
 
-        # Calcula o centro de preensão (palma) das duas mãos: média (pulso, indicador, mínimo)
+        # Calcula palma, pulso e pontos dos dedos (indicador, mínimo, polegar) das duas mãos
         raw_hands = [
-            (15, 19, 17),  # Braço A (pulso 15, indicador 19, mínimo 17)
-            (16, 20, 18),  # Braço B (pulso 16, indicador 20, mínimo 18)
+            (15, 19, 17, 21),  # Braço A (pulso 15, indicador 19, mínimo 17, polegar 21)
+            (16, 20, 18, 22),  # Braço B (pulso 16, indicador 20, mínimo 18, polegar 22)
         ]
         hand_items = []
-        for w_idx, i_idx, p_idx in raw_hands:
+        for w_idx, i_idx, p_idx, t_idx in raw_hands:
             palm_xy = (pts_px[w_idx] * 0.35 + pts_px[i_idx] * 0.35 + pts_px[p_idx] * 0.30)
             cx = int(np.clip(palm_xy[0], 0, w - 1))
             cy = int(np.clip(palm_xy[1], 0, h - 1))
             wx = int(np.clip(pts_px[w_idx, 0], 0, w - 1))
             wy = int(np.clip(pts_px[w_idx, 1], 0, h - 1))
+            f_pts = tuple(
+                (
+                    int(np.clip(pts_px[k, 0], 0, w - 1)),
+                    int(np.clip(pts_px[k, 1], 0, h - 1)),
+                )
+                for k in (i_idx, p_idx, t_idx)
+            )
             is_vis = bool(
                 vis[w_idx] >= 0.30
                 and 0 <= pts_px[w_idx, 0] <= w
                 and 0 <= pts_px[w_idx, 1] <= h
             )
-            hand_items.append((cx, cy, wx, wy, is_vis))
+            hand_items.append((cx, cy, wx, wy, is_vis, f_pts))
 
         # Ordena pelo X na tela para nomear MAO ESQ / MAO DIR de forma consistente com o espelho
         hand_items.sort(key=lambda item: item[0])
@@ -184,8 +208,9 @@ class PoseDetector:
                 center_px=(cx, cy),
                 wrist_px=(wx, wy),
                 visible=is_vis,
+                finger_pts=f_pts,
             )
-            for idx, (cx, cy, wx, wy, is_vis) in enumerate(hand_items)
+            for idx, (cx, cy, wx, wy, is_vis, f_pts) in enumerate(hand_items)
         ]
 
         return DetectedBody(

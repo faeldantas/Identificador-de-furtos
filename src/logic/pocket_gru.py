@@ -59,7 +59,7 @@ class PocketGRUInference:
             raise FileNotFoundError(f"Modelo PyTorch GRU nao encontrado em {self.model_path}")
 
         checkpoint = torch.load(self.model_path, map_location="cpu", weights_only=True)
-        self.seq_len: int = int(checkpoint.get("seq_len", 25))
+        self.seq_len: int = int(checkpoint.get("seq_len", 60))
         input_dim: int = int(checkpoint.get("input_dim", NUM_TEMPORAL_FEATURES))
         hidden_dim: int = int(checkpoint.get("hidden_dim", 32))
 

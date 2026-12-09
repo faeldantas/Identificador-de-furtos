@@ -1,15 +1,14 @@
-"""Motor espaço-temporal para prever ocultação de objetos no bolso (Passo 5).
+"""Motor espaço-temporal para prever ocultação de objetos no bolso (Passo 5 — v2).
 
-Rastreia a sequência de eventos no tempo real (em segundos, independente do FPS):
-1. Objeto detectado próximo/na mão (SEGURANDO).
-2. Mão carregando o objeto aproxima-se e entra na Zona do Bolso (NO_BOLSO).
-3. Objeto sofre oclusão (desaparece da visão do YOLO dentro/perto do bolso).
-4. Mão sai do bolso vazia (ou permanece ocultando o objeto lá dentro) -> ALERTA_FURTO!
-
-Inclui proteção contra falsos positivos:
-- Mão vazia entrando no bolso -> risco baixo (12%), sem alerta.
-- Objeto deixado na mesa antes de colocar a mão no bolso -> cancela memória de carga.
-- Objeto retirado de volta na mão logo ao sair do bolso -> cancela alerta.
+Melhorias para cenário de supermercado:
+1. Itens pessoais (Celular, Carteira, Chaves) são reconhecidos e NÃO disparam alerta de furto;
+   qualquer outro objeto portátil dispara monitoramento e alerta.
+2. Interação com o bolso NÃO exige mais o centro exato da mão dentro do retângulo:
+   qualquer ponto da mão (dedos, palma ou pulso) OU a sobreposição da caixa do próprio
+   objeto com a zona do bolso já caracteriza entrada no bolso.
+3. Confirmação primária focada no retorno da mão vazia após o objeto ser colocado/ocultado
+   no bolso (além de checar que o objeto não foi deixado visível fora do bolso).
+4. Janela temporal padrão ampliada para 60 frames (~3 a 4 segundos).
 """
 
 from __future__ import annotations
@@ -22,9 +21,10 @@ from typing import Deque, Dict, List, Optional, Tuple
 import numpy as np
 
 from src.detectors.object_tracker import TrackedObject
-from src.detectors.pose_detector import DetectedBody, PocketZone
+from src.detectors.pose_detector import DetectedBody, HandAnchor, PocketZone
 
 NUM_TEMPORAL_FEATURES = 10
+DEFAULT_SEQ_LEN = 60
 
 
 @dataclass
@@ -36,6 +36,7 @@ class CarriedItemMemory:
     label: str
     last_seen_time: float
     last_seen_pos: Tuple[int, int]
+    is_personal: bool = False
     frames_held: int = 1
 
 
@@ -67,7 +68,7 @@ class PocketPredictionOutput:
     """Saída consolidada frame a frame para exibição e tomada de decisão."""
 
     risk_score: float               # 0.0 a 1.0 (0% a 100%)
-    stage: str                      # "NORMAL", "SEGURANDO", "NO_BOLSO", "VERIFICANDO", "ALERTA_FURTO"
+    stage: str                      # "NORMAL", "ITEM_PESSOAL", "SEGURANDO", "NO_BOLSO", "VERIFICANDO", "ALERTA_FURTO"
     summary_text: str               # Texto curto para o HUD
     alert_active: bool              # True enquanto o banner vermelho de furto estiver ativo
     latest_event: Optional[TheftEvent]
@@ -84,14 +85,37 @@ def compute_torso_scale(body: DetectedBody) -> float:
     )
 
 
+def hand_distance_to_object(hand: HandAnchor, obj: TrackedObject) -> float:
+    """Menor distância entre qualquer ponto da mão (palma, pulso, dedos) e a caixa do objeto."""
+    return min(obj.distance_to_point(pt) for pt in hand.all_points)
+
+
+def hand_interacts_with_pocket(
+    hand: HandAnchor,
+    pocket: PocketZone,
+    held_obj: Optional[TrackedObject] = None,
+    hand_margin: int = 26,
+    obj_margin: int = 22,
+) -> bool:
+    """Retorna True se dedos/palma/pulso da mão OU a caixa do objeto segurado tocarem o bolso."""
+    if any(pocket.contains_point(pt, margin=hand_margin) for pt in hand.all_points):
+        return True
+    if held_obj is not None and pocket.intersects_bbox(held_obj.bbox, margin=obj_margin):
+        return True
+    return False
+
+
 def extract_frame_pocket_features(
     body: Optional[DetectedBody],
     objects: List[TrackedObject],
+    ignore_personal: bool = True,
 ) -> np.ndarray:
     """Extrai 10 features normalizadas do frame atual para sequências temporais (PyTorch GRU)."""
+    monitored_objs = [o for o in objects if not (ignore_personal and o.is_personal)]
+
     if body is None or not body.pockets:
         return np.array(
-            [3.0, 0.0, 3.0, 0.0, 3.0, float(bool(objects)), 0.0, 0.0, 0.0, 0.0],
+            [3.0, 0.0, 3.0, 0.0, 3.0, float(bool(monitored_objs)), 0.0, 0.0, 0.0, 0.0],
             dtype=np.float32,
         )
 
@@ -102,29 +126,24 @@ def extract_frame_pocket_features(
         if not hand.visible:
             continue
         for pocket in body.pockets:
-            d = (
-                float(
-                    np.hypot(
-                        hand.center_px[0] - pocket.center[0],
-                        hand.center_px[1] - pocket.center[1],
-                    )
-                )
-                / scale
+            d = min(
+                float(np.hypot(pt[0] - pocket.center[0], pt[1] - pocket.center[1])) / scale
+                for pt in hand.all_points
             )
             min_hand_pocket = min(min_hand_pocket, d)
-            if pocket.contains_point(hand.center_px, margin=14):
+            if hand_interacts_with_pocket(hand, pocket):
                 hand_in_pocket = 1.0
 
     min_hand_obj = 3.0
     obj_held = 0.0
     min_obj_pocket = 3.0
-    grab_radius = max(55.0, scale * 0.48)
+    grab_radius = max(60.0, scale * 0.50)
 
-    for obj in objects:
+    for obj in monitored_objs:
         for hand in body.hands:
             if not hand.visible:
                 continue
-            d_px = obj.distance_to_point(hand.center_px)
+            d_px = hand_distance_to_object(hand, obj)
             min_hand_obj = min(min_hand_obj, d_px / scale)
             if d_px <= grab_radius:
                 obj_held = 1.0
@@ -159,7 +178,7 @@ def extract_frame_pocket_features(
             float(np.clip(min_hand_obj, 0.0, 3.0)),
             obj_held,
             float(np.clip(min_obj_pocket, 0.0, 3.0)),
-            1.0 if objects else 0.0,
+            1.0 if monitored_objs else 0.0,
             *rel_coords,
         ],
         dtype=np.float32,
@@ -167,21 +186,23 @@ def extract_frame_pocket_features(
 
 
 class PocketTheftPredictor:
-    """Analisa a dinâmica temporal entre mãos, objetos rastreados e bolsos."""
+    """Analisa a dinâmica temporal entre mãos, objetos monitorados e bolsos."""
 
     def __init__(
         self,
-        carry_memory_sec: float = 2.4,
-        exit_verify_sec: float = 0.32,
-        conceal_dwell_sec: float = 1.15,
+        carry_memory_sec: float = 2.6,
+        exit_verify_sec: float = 0.35,
+        conceal_dwell_sec: float = 2.0,
         alert_hold_sec: float = 4.5,
-        sequence_len: int = 25,
+        sequence_len: int = DEFAULT_SEQ_LEN,
+        ignore_personal: bool = True,
     ) -> None:
         self.carry_memory_sec = carry_memory_sec
         self.exit_verify_sec = exit_verify_sec
         self.conceal_dwell_sec = conceal_dwell_sec
         self.alert_hold_sec = alert_hold_sec
         self.sequence_len = sequence_len
+        self.ignore_personal = ignore_personal
 
         self._hand_states: Dict[str, HandPocketTracker] = {
             "MAO ESQ": HandPocketTracker(),
@@ -215,18 +236,18 @@ class PocketTheftPredictor:
     def _is_item_visible_outside_pockets(
         self,
         item: CarriedItemMemory,
-        hand_pt: Tuple[int, int],
+        hand: HandAnchor,
         pockets: List[PocketZone],
         objects: List[TrackedObject],
         grab_radius: float,
     ) -> bool:
-        """Retorna True se o objeto tiver sido deixado visível fora do bolso e longe da mão."""
+        """Retorna True se o objeto estiver visível fora do bolso e longe da mão."""
         for obj in objects:
             same_item = obj.track_id == item.track_id or obj.class_id == item.class_id
             if not same_item:
                 continue
-            in_any_pocket = any(p.contains_point(obj.center, margin=25) for p in pockets)
-            near_this_hand = obj.distance_to_point(hand_pt) <= (grab_radius * 1.25)
+            in_any_pocket = any(p.intersects_bbox(obj.bbox, margin=22) for p in pockets)
+            near_this_hand = hand_distance_to_object(hand, obj) <= (grab_radius * 1.25)
             if not in_any_pocket and not near_this_hand:
                 return True
         return False
@@ -241,7 +262,9 @@ class PocketTheftPredictor:
         if now is None:
             now = time.perf_counter()
 
-        feat = extract_frame_pocket_features(body, objects)
+        feat = extract_frame_pocket_features(
+            body, objects, ignore_personal=self.ignore_personal
+        )
         self.feature_window.append(feat)
 
         alert_active = (now - self._last_alert_time) <= self.alert_hold_sec
@@ -271,22 +294,22 @@ class PocketTheftPredictor:
             )
 
         scale = compute_torso_scale(body)
-        grab_radius = max(55.0, scale * 0.48)
+        grab_radius = max(60.0, scale * 0.50)
 
         highest_risk = 0.0
         dominant_stage = "NORMAL"
-        dominant_text = f"MONITORANDO | EVENTOS: {len(self.events)}"
+        dominant_text = f"MONITORANDO | ALERTAS: {len(self.events)}"
 
         for hand in body.hands:
             st = self._hand_states.setdefault(hand.name, HandPocketTracker())
             if not hand.visible:
                 continue
 
-            # 1. Verifica se a mão está segurando algum objeto visível neste frame
+            # 1. Verifica qual objeto está mais próximo de qualquer ponto desta mão
             held_obj: Optional[TrackedObject] = None
             best_d = grab_radius
             for obj in objects:
-                d = obj.distance_to_point(hand.center_px)
+                d = hand_distance_to_object(hand, obj)
                 if d <= best_d:
                     best_d = d
                     held_obj = obj
@@ -303,9 +326,10 @@ class PocketTheftPredictor:
                     label=held_obj.label,
                     last_seen_time=now,
                     last_seen_pos=held_obj.center,
+                    is_personal=held_obj.is_personal,
                     frames_held=prev_frames,
                 )
-                # Se estava aguardando confirmação pós-bolso e o objeto saiu junto na mão -> falso alarme cancelado!
+                # Se a mão retornou segurando o objeto de volta -> não foi guardado no bolso!
                 if (
                     st.pending_item is not None
                     and st.pending_item.class_id == held_obj.class_id
@@ -314,10 +338,10 @@ class PocketTheftPredictor:
                     st.pending_verification_pocket = None
                     st.exited_pocket_time = None
 
-            # 2. Proteção anti-falso-positivo: objeto largado na mesa / fora do bolso
+            # 2. Proteção anti-falso-positivo: objeto deixado fora do bolso (ex.: na mesa/prateleira)
             if st.carrying is not None and held_obj is None:
                 if self._is_item_visible_outside_pockets(
-                    st.carrying, hand.center_px, body.pockets, objects, grab_radius
+                    st.carrying, hand, body.pockets, objects, grab_radius
                 ):
                     st.carrying = None
                 elif (
@@ -328,35 +352,41 @@ class PocketTheftPredictor:
 
             if st.pending_item is not None:
                 if self._is_item_visible_outside_pockets(
-                    st.pending_item, hand.center_px, body.pockets, objects, grab_radius
+                    st.pending_item, hand, body.pockets, objects, grab_radius
                 ):
                     st.pending_item = None
                     st.pending_verification_pocket = None
                     st.exited_pocket_time = None
 
-            # 3. Verifica se a mão está dentro de algum bolso válido
+            # 3. Interação com o bolso (por dedos/palma/pulso OU caixa do objeto tocando o bolso)
             current_pocket: Optional[PocketZone] = None
             if body.pockets_in_frame:
                 for pocket in body.pockets:
-                    if pocket.contains_point(hand.center_px, margin=14):
+                    if hand_interacts_with_pocket(hand, pocket, held_obj=held_obj):
                         current_pocket = pocket
                         break
 
-            # Caso o objeto tenha aparecido diretamente na entrada do bolso junto à mão
+            # Se um objeto tocar diretamente a entrada do bolso enquanto esta mão está por perto
             if current_pocket is not None and st.carrying is None:
                 for obj in objects:
-                    if current_pocket.contains_point(obj.center, margin=20):
+                    if current_pocket.intersects_bbox(obj.bbox, margin=22):
                         st.carrying = CarriedItemMemory(
                             track_id=obj.track_id,
                             class_id=obj.class_id,
                             label=obj.label,
                             last_seen_time=now,
                             last_seen_pos=obj.center,
+                            is_personal=obj.is_personal,
                             frames_held=2,
                         )
                         break
 
-            # 4. Transições de entrada, permanência e saída do bolso
+            # 4. Se for ITEM PESSOAL (ex.: Celular, Carteira, Chaves) e ignore_personal=True -> não alerta!
+            carrying_ignored_personal = (
+                st.carrying is not None and st.carrying.is_personal and self.ignore_personal
+            )
+
+            # 5. Transições de entrada, permanência e retorno da mão vazia
             if current_pocket is not None:
                 if st.entered_pocket_name != current_pocket.name:
                     st.entered_pocket_name = current_pocket.name
@@ -364,54 +394,61 @@ class PocketTheftPredictor:
 
                 dwell = now - (st.entered_pocket_time or now)
 
-                if st.carrying is not None:
-                    # Verifica se o objeto já sumiu (ocluído pelo bolso)
+                if carrying_ignored_personal and st.carrying is not None:
+                    if highest_risk == 0.0:
+                        dominant_stage = "ITEM_PESSOAL"
+                        dominant_text = (
+                            f"ITEM PESSOAL ({st.carrying.label}) NO {current_pocket.name} - IGNORADO"
+                        )
+                elif st.carrying is not None:
                     obj_still_seen_here = any(
                         o.class_id == st.carrying.class_id
                         and (
-                            o.distance_to_point(hand.center_px) <= grab_radius
-                            or current_pocket.contains_point(o.center, margin=25)
+                            hand_distance_to_object(hand, o) <= grab_radius
+                            or current_pocket.intersects_bbox(o.bbox, margin=22)
                         )
                         for o in objects
                     )
                     if not obj_still_seen_here and dwell >= self.conceal_dwell_sec:
-                        # Ocultou o objeto dentro do bolso e manteve lá dentro!
                         self._register_theft_event(
                             now, hand.name, current_pocket.name, st.carrying, conf=0.92
                         )
                         st.carrying = None
                         st.pending_item = None
                     else:
-                        hand_risk = min(0.90, 0.72 + 0.18 * (dwell / self.conceal_dwell_sec))
+                        hand_risk = min(0.88, 0.68 + 0.20 * (dwell / self.conceal_dwell_sec))
                         if hand_risk > highest_risk:
                             highest_risk = hand_risk
                             dominant_stage = "NO_BOLSO"
                             dominant_text = (
-                                f"SUSPEITA: {st.carrying.label} NO {current_pocket.name}!"
+                                f"OBJETO ({st.carrying.label}) NA REGIAO DO {current_pocket.name}!"
                             )
                 else:
-                    # Mão vazia no bolso -> risco baixo, sem disparar furto
-                    if 0.12 > highest_risk:
-                        highest_risk = 0.12
+                    if 0.10 > highest_risk:
+                        highest_risk = 0.10
                         dominant_stage = "NORMAL"
                         dominant_text = f"MAO VAZIA NO {current_pocket.name}"
 
             else:
-                # Mão está fora do bolso
+                # Mão saiu / afastou-se da zona do bolso
                 if st.entered_pocket_name is not None:
-                    # Acabou de sair do bolso!
-                    if st.carrying is not None:
+                    if st.carrying is not None and not carrying_ignored_personal:
                         st.pending_item = st.carrying
                         st.pending_verification_pocket = st.entered_pocket_name
                         st.exited_pocket_time = now
                         st.carrying = None
+                    elif carrying_ignored_personal:
+                        st.carrying = None
                     st.entered_pocket_name = None
                     st.entered_pocket_time = None
 
-                # Verifica janela curta pós-saída do bolso para confirmar que o objeto sumiu lá dentro
+                # Confirmação principal: a mão retornou VAZIA após guardar objeto no bolso!
                 if st.pending_item is not None and st.exited_pocket_time is not None:
                     elapsed_exit = now - st.exited_pocket_time
-                    if elapsed_exit >= self.exit_verify_sec:
+                    hand_is_empty = held_obj is None or (
+                        held_obj.is_personal and self.ignore_personal
+                    )
+                    if elapsed_exit >= self.exit_verify_sec and hand_is_empty:
                         self._register_theft_event(
                             now,
                             hand.name,
@@ -427,33 +464,37 @@ class PocketTheftPredictor:
                             highest_risk = 0.88
                             dominant_stage = "VERIFICANDO"
                             dominant_text = (
-                                f"VERIFICANDO SAIDA DO {st.pending_verification_pocket}..."
+                                f"VERIFICANDO RETORNO DA MAO ({st.pending_verification_pocket})..."
                             )
 
-                # Se estiver segurando um objeto fora do bolso, calcula risco pela proximidade ao bolso
+                # Se estiver segurando um item fora do bolso
                 if st.carrying is not None and body.pockets:
-                    min_dist_pocket = min(
-                        float(
-                            np.hypot(
-                                hand.center_px[0] - p.center[0],
-                                hand.center_px[1] - p.center[1],
-                            )
-                        )
-                        for p in body.pockets
-                    )
-                    norm_d = min_dist_pocket / scale
-                    if norm_d < 1.8:
-                        proximity_factor = 1.0 - (norm_d / 1.8)
-                        hand_risk = 0.25 + 0.42 * proximity_factor
+                    if carrying_ignored_personal:
+                        if highest_risk == 0.0:
+                            dominant_stage = "ITEM_PESSOAL"
+                            dominant_text = f"ITEM PESSOAL NA MAO: {st.carrying.label} (IGNORADO)"
                     else:
-                        hand_risk = 0.20
+                        min_dist_pocket = min(
+                            float(
+                                np.hypot(
+                                    hand.center_px[0] - p.center[0],
+                                    hand.center_px[1] - p.center[1],
+                                )
+                            )
+                            for p in body.pockets
+                        )
+                        norm_d = min_dist_pocket / scale
+                        if norm_d < 1.8:
+                            proximity_factor = 1.0 - (norm_d / 1.8)
+                            hand_risk = 0.25 + 0.40 * proximity_factor
+                        else:
+                            hand_risk = 0.20
 
-                    if hand_risk > highest_risk:
-                        highest_risk = hand_risk
-                        dominant_stage = "SEGURANDO"
-                        dominant_text = f"SEGURANDO {st.carrying.label} ({hand.name})"
+                        if hand_risk > highest_risk:
+                            highest_risk = hand_risk
+                            dominant_stage = "SEGURANDO"
+                            dominant_text = f"SEGURANDO {st.carrying.label} ({hand.name})"
 
-        # Recalcula status de alerta caso um novo evento tenha acabado de ser registrado neste frame
         alert_active = (now - self._last_alert_time) <= self.alert_hold_sec
         latest_evt = self.events[-1] if self.events else None
 
@@ -462,7 +503,7 @@ class PocketTheftPredictor:
                 risk_score=1.0,
                 stage="ALERTA_FURTO",
                 summary_text=(
-                    f"POSSIVEL FURTO: {latest_evt.object_label} GUARDADO NO {latest_evt.pocket_name}!"
+                    f"POSSIVEL FURTO: {latest_evt.object_label} NO {latest_evt.pocket_name} (MAO VAZIA)!"
                 ),
                 alert_active=True,
                 latest_event=latest_evt,

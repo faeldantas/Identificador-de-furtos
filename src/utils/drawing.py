@@ -21,6 +21,7 @@ COLOR_YELLOW = (40, 215, 255)
 COLOR_ORANGE = (30, 145, 255)
 COLOR_RED = (60, 70, 240)
 COLOR_CYAN = (235, 200, 50)
+COLOR_PERSONAL = (230, 145, 210)  # Lilás/azul claro para itens pessoais ignorados
 COLOR_MUTED = (180, 180, 180)
 
 FINGERTIP_INDICES = {4, 8, 12, 16, 20}
@@ -217,7 +218,10 @@ def draw_tracked_object(
     """Desenha caixa, ID de rastreamento do YOLO/ByteTrack e vínculo com a mão."""
     x1, y1, x2, y2 = obj.bbox
 
-    if in_pocket:
+    if obj.is_personal:
+        color = COLOR_PERSONAL
+        prefix = "[PESSOAL] "
+    elif in_pocket:
         color = COLOR_RED
         prefix = "[NO BOLSO] "
     elif is_held:
