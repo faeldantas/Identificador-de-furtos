@@ -8,9 +8,10 @@ Suporta dois backends:
 
 from __future__ import annotations
 
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Set, Tuple
+from typing import Deque, Dict, List, Set, Tuple
 
 import numpy as np
 import torch
@@ -103,6 +104,45 @@ class TrackedObject:
         return float(np.hypot(dx, dy))
 
 
+class TrackClassSmoother:
+    """Estabiliza o rótulo de cada track_id via votação ponderada por confiança nos últimos N frames.
+
+    Evita que um produto (ex.: Garrafa/Caixa) pisque como 'Celular' por 1 frame ruidoso
+    e acabe ignorado indevidamente como item pessoal.
+    """
+
+    def __init__(self, window_size: int = 12, max_stale_frames: int = 90) -> None:
+        self.window_size = window_size
+        self.max_stale_frames = max_stale_frames
+        self._history: Dict[int, Deque[Tuple[int, str, float]]] = {}
+        self._last_seen_frame: Dict[int, int] = {}
+
+    def smooth(
+        self, track_id: int, class_id: int, label: str, confidence: float, frame_idx: int
+    ) -> Tuple[int, str]:
+        if track_id not in self._history:
+            self._history[track_id] = deque(maxlen=self.window_size)
+        self._history[track_id].append((class_id, label, confidence))
+        self._last_seen_frame[track_id] = frame_idx
+
+        scores: Dict[Tuple[int, str], float] = defaultdict(float)
+        for cid, lbl, conf in self._history[track_id]:
+            scores[(cid, lbl)] += conf
+
+        best_cid, best_label = max(scores.items(), key=lambda kv: kv[1])[0]
+        return best_cid, best_label
+
+    def prune(self, current_frame: int) -> None:
+        stale = [
+            tid
+            for tid, last_f in self._last_seen_frame.items()
+            if (current_frame - last_f) > self.max_stale_frames
+        ]
+        for tid in stale:
+            self._history.pop(tid, None)
+            self._last_seen_frame.pop(tid, None)
+
+
 class ObjectTracker:
     """Executa YOLO11s ou YOLO-World com rastreamento ByteTrack mantendo o ID de cada objeto."""
 
@@ -148,6 +188,7 @@ class ObjectTracker:
         )
         self._frame_counter = 0
         self._last_tracked: List[TrackedObject] = []
+        self._class_smoother = TrackClassSmoother(window_size=12, max_stale_frames=90)
 
         resolved = Path(model_path)
         resolved.parent.mkdir(parents=True, exist_ok=True)
@@ -203,6 +244,8 @@ class ObjectTracker:
 
         for i in range(len(xyxy_arr)):
             cls_id = int(cls_arr[i])
+            track_id = int(id_arr[i])
+            conf = float(conf_arr[i])
 
             if self.backend == "world":
                 prompt = (
@@ -210,29 +253,41 @@ class ObjectTracker:
                     if 0 <= cls_id < len(self._prompt_list)
                     else str(names_map.get(cls_id, f"Obj_{cls_id}"))
                 )
-                label = self.world_prompts.get(prompt, prompt)
-                is_personal = label in self.personal_labels
+                raw_label = self.world_prompts.get(prompt, prompt)
             else:
                 if not self.only_portable and cls_id == 0:
                     continue
-                label = PORTABLE_COCO_CLASSES.get(
+                raw_label = PORTABLE_COCO_CLASSES.get(
                     cls_id, str(names_map.get(cls_id, f"Obj_{cls_id}"))
                 )
-                is_personal = (cls_id in PERSONAL_COCO_CLASS_IDS) or (
-                    label in self.personal_labels
+
+            stable_cls_id, stable_label = self._class_smoother.smooth(
+                track_id=track_id,
+                class_id=cls_id,
+                label=raw_label,
+                confidence=conf,
+                frame_idx=self._frame_counter,
+            )
+
+            if self.backend == "world":
+                is_personal = stable_label in self.personal_labels
+            else:
+                is_personal = (stable_cls_id in PERSONAL_COCO_CLASS_IDS) or (
+                    stable_label in self.personal_labels
                 )
 
             x1, y1, x2, y2 = (int(v) for v in xyxy_arr[i])
             tracked.append(
                 TrackedObject(
-                    track_id=int(id_arr[i]),
-                    class_id=cls_id,
-                    label=label,
-                    confidence=float(conf_arr[i]),
+                    track_id=track_id,
+                    class_id=stable_cls_id,
+                    label=stable_label,
+                    confidence=conf,
                     bbox=(x1, y1, x2, y2),
                     is_personal=is_personal,
                 )
             )
 
+        self._class_smoother.prune(self._frame_counter)
         self._last_tracked = tracked
         return tracked
