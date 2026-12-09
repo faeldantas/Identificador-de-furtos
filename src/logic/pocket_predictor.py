@@ -196,6 +196,7 @@ class PocketTheftPredictor:
         alert_hold_sec: float = 4.5,
         sequence_len: int = DEFAULT_SEQ_LEN,
         ignore_personal: bool = True,
+        min_frames_held: int = 3,
     ) -> None:
         self.carry_memory_sec = carry_memory_sec
         self.exit_verify_sec = exit_verify_sec
@@ -203,6 +204,7 @@ class PocketTheftPredictor:
         self.alert_hold_sec = alert_hold_sec
         self.sequence_len = sequence_len
         self.ignore_personal = ignore_personal
+        self.min_frames_held = min_frames_held
 
         self._hand_states: Dict[str, HandPocketTracker] = {
             "MAO ESQ": HandPocketTracker(),
@@ -393,6 +395,10 @@ class PocketTheftPredictor:
             )
 
             # 5. Transições de entrada, permanência e retorno da mão vazia
+            # Só considera carga confirmada se o objeto foi visto na mão por >= min_frames_held
+            confirmed_carrying = (
+                st.carrying is not None and st.carrying.frames_held >= self.min_frames_held
+            )
             if current_pocket is not None:
                 if st.entered_pocket_name != current_pocket.name:
                     st.entered_pocket_name = current_pocket.name
@@ -406,7 +412,7 @@ class PocketTheftPredictor:
                         dominant_text = (
                             f"ITEM PESSOAL ({st.carrying.label}) NO {current_pocket.name} - IGNORADO"
                         )
-                elif st.carrying is not None:
+                elif confirmed_carrying and st.carrying is not None:
                     obj_still_seen_here = any(
                         o.class_id == st.carrying.class_id
                         and (
@@ -440,12 +446,12 @@ class PocketTheftPredictor:
             else:
                 # Mão saiu / afastou-se da zona do bolso
                 if st.entered_pocket_name is not None:
-                    if st.carrying is not None and not carrying_ignored_personal:
+                    if confirmed_carrying and st.carrying is not None and not carrying_ignored_personal:
                         st.pending_item = st.carrying
                         st.pending_verification_pocket = st.entered_pocket_name
                         st.exited_pocket_time = now
                         st.carrying = None
-                    elif carrying_ignored_personal:
+                    elif carrying_ignored_personal or not confirmed_carrying:
                         st.carrying = None
                     st.entered_pocket_name = None
                     st.entered_pocket_time = None

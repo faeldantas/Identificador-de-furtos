@@ -148,20 +148,24 @@ class ObjectTracker:
 
     def __init__(
         self,
-        model_path: str | Path = "models/yolov8s-worldv2.pt",
+        model_path: str | Path = "models/yolov8m-worldv2.pt",
         backend: str = "world",
-        conf_threshold: float = 0.25,
-        imgsz: int = 480,
+        conf_threshold: float = 0.32,
+        imgsz: int = 640,
         only_portable: bool = True,
         personal_labels: Set[str] | None = None,
         world_prompts: Dict[str, str] | None = None,
         device: str = "auto",
         detect_every: int | None = None,
+        min_box_px: int = 20,
+        max_area_ratio: float = 0.45,
     ) -> None:
         self.backend = backend
         self.conf_threshold = conf_threshold
         self.imgsz = imgsz
         self.only_portable = only_portable
+        self.min_box_px = min_box_px
+        self.max_area_ratio = max_area_ratio
         self.personal_labels: Set[str] = (
             set(personal_labels) if personal_labels is not None else set(PERSONAL_ITEM_LABELS)
         )
@@ -211,6 +215,7 @@ class ObjectTracker:
         if self.detect_every > 1 and (self._frame_counter % self.detect_every != 1) and self._last_tracked:
             return list(self._last_tracked)
 
+        self._use_half = self.device.startswith("cuda") and torch.cuda.is_available()
         results = self._model.track(
             frame_bgr,
             persist=True,
@@ -219,6 +224,7 @@ class ObjectTracker:
             imgsz=self.imgsz,
             classes=self._allowed_classes,
             device=self.device,
+            half=self._use_half,
             verbose=False,
         )
         if not results:
@@ -242,7 +248,17 @@ class ObjectTracker:
         tracked: List[TrackedObject] = []
         names_map = results[0].names or {}
 
+        fh, fw = frame_bgr.shape[:2]
+        frame_area = max(1, fh * fw)
+
         for i in range(len(xyxy_arr)):
+            x1, y1, x2, y2 = (int(v) for v in xyxy_arr[i])
+            bw, bh = max(0, x2 - x1), max(0, y2 - y1)
+            if bw < self.min_box_px or bh < self.min_box_px:
+                continue
+            if (bw * bh) / frame_area > self.max_area_ratio:
+                continue
+
             cls_id = int(cls_arr[i])
             track_id = int(id_arr[i])
             conf = float(conf_arr[i])
@@ -276,7 +292,6 @@ class ObjectTracker:
                     stable_label in self.personal_labels
                 )
 
-            x1, y1, x2, y2 = (int(v) for v in xyxy_arr[i])
             tracked.append(
                 TrackedObject(
                     track_id=track_id,

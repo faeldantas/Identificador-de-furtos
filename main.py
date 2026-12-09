@@ -75,8 +75,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--yolo-size",
         type=int,
-        default=None,
-        help="Resolucao YOLO (padrao: 480 para world, 640 para yolo11)",
+        default=640,
+        help="Resolucao YOLO (padrao: 640)",
     )
     parser.add_argument(
         "--device",
@@ -118,9 +118,9 @@ def main() -> int:
     yolo_model_path = args.yolo_model or str(
         PROJECT_ROOT
         / "models"
-        / ("yolov8s-worldv2.pt" if args.yolo_backend == "world" else "yolo11s.pt")
+        / ("yolov8m-worldv2.pt" if args.yolo_backend == "world" else "yolo11s.pt")
     )
-    yolo_size = args.yolo_size or (480 if args.yolo_backend == "world" else 640)
+    yolo_size = args.yolo_size
     window_name = f"Identificador de Furtos - Supermercado ({args.yolo_backend.upper()} {yolo_size}px)"
 
     hand_model_path = PROJECT_ROOT / "models" / "hand_landmarker.task"

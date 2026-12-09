@@ -64,7 +64,7 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Caminho opcional do modelo YOLO",
     )
-    parser.add_argument("--yolo-size", type=int, default=None, help="Resolucao YOLO (padrao: 480 world / 640 yolo11)")
+    parser.add_argument("--yolo-size", type=int, default=640, help="Resolucao YOLO (padrao: 640)")
     parser.add_argument("--device", type=str, default="auto", help="Dispositivo YOLO: auto, cuda:0 ou cpu")
     parser.add_argument("--yolo-every", type=int, default=None, help="Executa YOLO a cada N frames")
     return parser.parse_args()
@@ -105,9 +105,9 @@ def main() -> int:
     yolo_model = args.yolo_model or str(
         PROJECT_ROOT
         / "models"
-        / ("yolov8s-worldv2.pt" if args.yolo_backend == "world" else "yolo11s.pt")
+        / ("yolov8m-worldv2.pt" if args.yolo_backend == "world" else "yolo11s.pt")
     )
-    yolo_size = args.yolo_size or (480 if args.yolo_backend == "world" else 640)
+    yolo_size = args.yolo_size
     tracker = ObjectTracker(
         model_path=yolo_model,
         backend=args.yolo_backend,
