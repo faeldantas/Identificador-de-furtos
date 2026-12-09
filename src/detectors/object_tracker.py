@@ -198,15 +198,39 @@ class ObjectTracker:
 
         resolved = Path(model_path)
         resolved.parent.mkdir(parents=True, exist_ok=True)
+        self._prompt_list = list(self.world_prompts.keys()) if backend == "world" else []
 
-        if backend == "world":
+        # Se estiver na GPU CUDA e já existir um motor TensorRT (.engine) compilado (ou -baked.pt sem CLIP), usa-o
+        if resolved.suffix.lower() == ".pt" and not resolved.stem.endswith("-baked"):
+            baked_engine = resolved.with_name(f"{resolved.stem}-baked.engine")
+            direct_engine = resolved.with_suffix(".engine")
+            baked_pt = resolved.with_name(f"{resolved.stem}-baked.pt")
+            if self.device.startswith("cuda") and baked_engine.exists():
+                resolved = baked_engine
+            elif self.device.startswith("cuda") and direct_engine.exists():
+                resolved = direct_engine
+            elif backend == "world" and baked_pt.exists():
+                resolved = baked_pt
+
+        self.active_model_path = resolved
+        is_compiled_graph = resolved.suffix.lower() in {".engine", ".onnx", ".torchscript"}
+
+        if is_compiled_graph:
+            # Modelos compilados (.engine TensorRT / .onnx) já possuem as classes congeladas no grafo
+            self._model = YOLO(str(resolved), task="detect")
+            self._allowed_classes = (
+                None
+                if backend == "world"
+                else (sorted(PORTABLE_COCO_CLASSES.keys()) if only_portable else None)
+            )
+        elif backend == "world":
             self._model = YOLOWorld(str(resolved))
-            self._prompt_list = list(self.world_prompts.keys())
-            self._model.set_classes(self._prompt_list)
-            self._allowed_classes: List[int] | None = None
+            # Se for o modelo -baked.pt já salvo com as 18 classes, evita recarregar o CLIP de 338 MB
+            if not resolved.stem.endswith("-baked"):
+                self._model.set_classes(self._prompt_list)
+            self._allowed_classes = None
         else:
             self._model = YOLO(str(resolved))
-            self._prompt_list = []
             self._allowed_classes = (
                 sorted(PORTABLE_COCO_CLASSES.keys()) if only_portable else None
             )

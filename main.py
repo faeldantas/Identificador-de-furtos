@@ -175,6 +175,7 @@ def main() -> int:
     )
     print(
         f"Aceleracao YOLO: {object_tracker.device_label} | "
+        f"Arquivo ativo: {object_tracker.active_model_path.name} | "
         f"Frame skipping: 1 a cada {object_tracker.detect_every} frame(s)"
     )
 
