@@ -189,20 +189,34 @@ def draw_body_and_pockets(
             cv2.LINE_AA,
         )
 
-    # 3. Âncoras de preensão das mãos (centro da palma)
+    # 3. Âncoras de preensão das mãos (centro da palma, pontas dos dedos e estado aberta/fechada)
     for hand in body.hands:
         if not hand.visible:
             continue
         cx, cy = hand.center_px
-        cv2.circle(frame, (cx, cy), 12, COLOR_YELLOW, 2, cv2.LINE_AA)
-        cv2.circle(frame, (cx, cy), 4, COLOR_WHITE, -1, cv2.LINE_AA)
+        hand_color = (
+            color_for_hand_state(hand.hand_state) if hand.hand_state is not None else COLOR_YELLOW
+        )
+        cv2.circle(frame, (cx, cy), 10, hand_color, 2, cv2.LINE_AA)
+        cv2.circle(frame, (cx, cy), 3, COLOR_WHITE, -1, cv2.LINE_AA)
+        for fx, fy in hand.finger_pts:
+            cv2.circle(frame, (int(fx), int(fy)), 4, hand_color, -1, cv2.LINE_AA)
+
+        state_short = ""
+        if hand.hand_state == "MAO ABERTA":
+            state_short = " [ABERTA]"
+        elif hand.hand_state == "MAO FECHADA":
+            state_short = " [FECHADA]"
+        elif hand.hand_state == "SEMI-ABERTA":
+            state_short = " [SEMI]"
+
         cv2.putText(
             frame,
-            hand.name,
+            f"{hand.name}{state_short}",
             (cx + 14, cy + 5),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.48,
-            COLOR_YELLOW,
+            hand_color,
             1,
             cv2.LINE_AA,
         )

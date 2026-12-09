@@ -61,13 +61,14 @@ class PocketZone:
 
 @dataclass
 class HandAnchor:
-    """Posição estimada da palma, pulso e pontas dos dedos a partir da Pose corporal."""
+    """Posição estimada da palma, pulso, pontas dos dedos e estado (aberta/fechada)."""
 
     name: str  # "MAO ESQ" ou "MAO DIR" (referente à tela)
     center_px: Tuple[int, int]
     wrist_px: Tuple[int, int]
     visible: bool
     finger_pts: Tuple[Tuple[int, int], ...] = ()
+    hand_state: str | None = None  # "MAO ABERTA", "MAO FECHADA", "SEMI-ABERTA" ou None
 
     @property
     def all_points(self) -> Tuple[Tuple[int, int], ...]:
@@ -84,6 +85,56 @@ class DetectedBody:
     hands: List[HandAnchor]    # Mãos visíveis
     pockets: List[PocketZone]  # Zonas de bolso (esquerdo e direito da tela)
     pockets_in_frame: bool     # True se a região do quadril estiver dentro do vídeo
+
+
+def enrich_body_with_hand_landmarks(
+    body: DetectedBody,
+    detected_hands: List,
+    hand_states: List[str],
+) -> None:
+    """Associa os 21 pontos precisos do HandLandmarker às mãos do PoseDetector.
+
+    Substitui as pontas aproximadas da Pose pelas 5 pontas reais dos dedos [4, 8, 12, 16, 20]
+    e anexa o estado atual da mão ('MAO ABERTA' / 'MAO FECHADA' / 'SEMI-ABERTA').
+    """
+    if not detected_hands or not body.hands:
+        return
+
+    pts = body.landmarks_px
+    torso_scale = max(
+        float(np.linalg.norm(pts[23] - pts[24])),
+        float(np.linalg.norm(pts[11] - pts[12])) * 0.68,
+        80.0,
+    )
+    max_match_dist = max(120.0, torso_scale * 0.95)
+    used_anchors: set[int] = set()
+
+    for det_hand, state_str in zip(detected_hands, hand_states):
+        lm = det_hand.landmarks_px  # (21, 2)
+        palm_xy = (int(lm[9, 0]), int(lm[9, 1]))
+        wrist_xy = (int(lm[0, 0]), int(lm[0, 1]))
+        tips = tuple((int(lm[idx, 0]), int(lm[idx, 1])) for idx in (4, 8, 12, 16, 20))
+
+        best_idx: int | None = None
+        best_dist = max_match_dist
+        for idx, anchor in enumerate(body.hands):
+            if idx in used_anchors:
+                continue
+            d_palm = float(np.hypot(palm_xy[0] - anchor.center_px[0], palm_xy[1] - anchor.center_px[1]))
+            d_wrist = float(np.hypot(wrist_xy[0] - anchor.wrist_px[0], wrist_xy[1] - anchor.wrist_px[1]))
+            d = min(d_palm, d_wrist)
+            if d < best_dist:
+                best_dist = d
+                best_idx = idx
+
+        if best_idx is not None:
+            used_anchors.add(best_idx)
+            anchor = body.hands[best_idx]
+            anchor.center_px = palm_xy
+            anchor.wrist_px = wrist_xy
+            anchor.finger_pts = tips
+            anchor.hand_state = state_str
+            anchor.visible = True
 
 
 def ensure_pose_model(model_path: Path) -> Path:

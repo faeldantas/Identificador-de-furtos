@@ -19,7 +19,7 @@ import cv2
 from src.camera import WebcamStream
 from src.detectors.hand_detector import HandDetector
 from src.detectors.object_tracker import ObjectTracker
-from src.detectors.pose_detector import PoseDetector
+from src.detectors.pose_detector import PoseDetector, enrich_body_with_hand_landmarks
 from src.logic.hand_ml import HandMLClassifier
 from src.logic.hand_state import HandStateResult, HandStateSmoother, classify_hand_landmarks
 from src.logic.pocket_gru import PocketGRUInference
@@ -89,6 +89,11 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=None,
         help="Executa YOLO a cada N frames (padrao: 1 na GPU, 2 na CPU)",
+    )
+    parser.add_argument(
+        "--no-fingers",
+        action="store_true",
+        help="Desativa os 21 pontos dos dedos (HandLandmarker) dentro do modo de furto",
     )
     parser.add_argument(
         "--alert-personal",
@@ -186,6 +191,17 @@ def main() -> int:
                 if current_mode == "pocket":
                     body = pose_detector.detect(frame)
                     objects = object_tracker.track(frame)
+
+                    # Integra os 21 pontos dos dedos (aberta/fechada) ao corpo para aumentar a precisão
+                    if body is not None and not args.no_fingers:
+                        det_hands = hand_detector.detect(frame)
+                        hand_smoother.reset_missing(len(det_hands))
+                        det_states = []
+                        for h_idx, h_obj in enumerate(det_hands):
+                            geo_st = classify_hand_landmarks(h_obj.landmarks_px)
+                            sm_st = hand_smoother.update(h_idx, geo_st)
+                            det_states.append(sm_st.state)
+                        enrich_body_with_hand_landmarks(body, det_hands, det_states)
 
                     pred = pocket_predictor.update(body, objects)
                     gru_prob = (

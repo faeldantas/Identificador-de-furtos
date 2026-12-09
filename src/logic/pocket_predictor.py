@@ -339,6 +339,12 @@ class PocketTheftPredictor:
                     st.exited_pocket_time = None
 
             # 2. Proteção anti-falso-positivo: objeto deixado fora do bolso (ex.: na mesa/prateleira)
+            # Se a mão estiver FECHADA (segurando objeto pequeno com oclusão dos dedos), estende a memória de carga.
+            carry_timeout = (
+                self.carry_memory_sec * 1.5
+                if hand.hand_state == "MAO FECHADA"
+                else self.carry_memory_sec
+            )
             if st.carrying is not None and held_obj is None:
                 if self._is_item_visible_outside_pockets(
                     st.carrying, hand, body.pockets, objects, grab_radius
@@ -346,7 +352,7 @@ class PocketTheftPredictor:
                     st.carrying = None
                 elif (
                     st.entered_pocket_name is None
-                    and (now - st.carrying.last_seen_time) > self.carry_memory_sec
+                    and (now - st.carrying.last_seen_time) > carry_timeout
                 ):
                     st.carrying = None
 
@@ -424,10 +430,12 @@ class PocketTheftPredictor:
                                 f"OBJETO ({st.carrying.label}) NA REGIAO DO {current_pocket.name}!"
                             )
                 else:
-                    if 0.10 > highest_risk:
-                        highest_risk = 0.10
+                    empty_risk = 0.05 if hand.hand_state == "MAO ABERTA" else 0.10
+                    if empty_risk > highest_risk:
+                        highest_risk = empty_risk
                         dominant_stage = "NORMAL"
-                        dominant_text = f"MAO VAZIA NO {current_pocket.name}"
+                        state_hint = "ABERTA/VAZIA" if hand.hand_state == "MAO ABERTA" else "VAZIA"
+                        dominant_text = f"MAO {state_hint} NO {current_pocket.name}"
 
             else:
                 # Mão saiu / afastou-se da zona do bolso
@@ -443,18 +451,30 @@ class PocketTheftPredictor:
                     st.entered_pocket_time = None
 
                 # Confirmação principal: a mão retornou VAZIA após guardar objeto no bolso!
+                # Se os 21 pontos confirmarem MAO ABERTA ao sair, acelera e eleva a confiança da detecção.
+                # Se a mão sair ainda FECHADA (pode ainda estar segurando o item no punho), aguarda um pouco mais.
                 if st.pending_item is not None and st.exited_pocket_time is not None:
                     elapsed_exit = now - st.exited_pocket_time
                     hand_is_empty = held_obj is None or (
                         held_obj.is_personal and self.ignore_personal
                     )
-                    if elapsed_exit >= self.exit_verify_sec and hand_is_empty:
+                    if hand.hand_state == "MAO ABERTA":
+                        needed_verify = min(0.15, self.exit_verify_sec)
+                        confirm_conf = 0.99
+                    elif hand.hand_state == "MAO FECHADA":
+                        needed_verify = self.exit_verify_sec * 1.5
+                        confirm_conf = 0.90
+                    else:
+                        needed_verify = self.exit_verify_sec
+                        confirm_conf = 0.96
+
+                    if elapsed_exit >= needed_verify and hand_is_empty:
                         self._register_theft_event(
                             now,
                             hand.name,
                             st.pending_verification_pocket or "BOLSO",
                             st.pending_item,
-                            conf=0.96,
+                            conf=confirm_conf,
                         )
                         st.pending_item = None
                         st.pending_verification_pocket = None
