@@ -61,16 +61,22 @@ def parse_args() -> argparse.Namespace:
         help="Modo inicial: 'pocket' (Detector de Furto) ou 'hand' (Mao Aberta/Fechada)",
     )
     parser.add_argument(
+        "--yolo-backend",
+        choices=("world", "yolo11"),
+        default="world",
+        help="Detector de objetos: 'world' (YOLO-World vocabulario aberto) ou 'yolo11' (YOLO11s COCO)",
+    )
+    parser.add_argument(
         "--yolo-model",
         type=str,
-        default=str(PROJECT_ROOT / "models" / "yolo11s.pt"),
-        help="Pesos YOLO (padrao: models/yolo11s.pt)",
+        default=None,
+        help="Caminho opcional dos pesos YOLO (padrao automatico conforme --yolo-backend)",
     )
     parser.add_argument(
         "--yolo-size",
         type=int,
-        default=640,
-        help="Resolucao de inferencia do YOLO (padrao: 640)",
+        default=None,
+        help="Resolucao YOLO (padrao: 480 para world, 640 para yolo11)",
     )
     parser.add_argument(
         "--alert-personal",
@@ -92,14 +98,22 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    window_name = "Identificador de Furtos - Supermercado (YOLO11s 640px)"
+    yolo_model_path = args.yolo_model or str(
+        PROJECT_ROOT
+        / "models"
+        / ("yolov8s-worldv2.pt" if args.yolo_backend == "world" else "yolo11s.pt")
+    )
+    yolo_size = args.yolo_size or (480 if args.yolo_backend == "world" else 640)
+    window_name = f"Identificador de Furtos - Supermercado ({args.yolo_backend.upper()} {yolo_size}px)"
 
     hand_model_path = PROJECT_ROOT / "models" / "hand_landmarker.task"
     pose_model_path = PROJECT_ROOT / "models" / "pose_landmarker_lite.task"
     ml_hand_path = PROJECT_ROOT / "models" / "hand_classifier.joblib"
     gru_pocket_path = PROJECT_ROOT / "models" / "pocket_gru.pt"
 
-    print(f"Carregando modelos (MediaPipe Pose + {Path(args.yolo_model).name} @ {args.yolo_size}px)...")
+    print(
+        f"Carregando modelos (MediaPipe Pose + {Path(yolo_model_path).name} [{args.yolo_backend}] @ {yolo_size}px)..."
+    )
 
     ml_classifier: HandMLClassifier | None = None
     if ml_hand_path.exists():
@@ -121,8 +135,9 @@ def main() -> int:
     current_mode = args.mode
 
     object_tracker = ObjectTracker(
-        model_path=args.yolo_model,
-        imgsz=args.yolo_size,
+        model_path=yolo_model_path,
+        backend=args.yolo_backend,
+        imgsz=yolo_size,
         only_portable=not args.all_objects,
     )
 

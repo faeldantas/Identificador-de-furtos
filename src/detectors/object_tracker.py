@@ -1,7 +1,9 @@
-"""Detecção e rastreamento (Object Tracking) de objetos portáteis usando YOLO11s + ByteTrack.
+"""Detecção e rastreamento (Object Tracking) de objetos portáteis usando YOLO11s ou YOLO-World + ByteTrack.
 
-Inclui classificação de itens pessoais (ex.: Celular, Carteira, Chaves) que NÃO devem
-gerar alerta de furto em ambiente de supermercado, alertando para qualquer outro objeto.
+Suporta dois backends:
+- "world" (YOLO-World v2): vocabulário aberto por texto livre (reconhece carteira, chaves,
+  celular e produtos de supermercado sem precisar retreinar o modelo).
+- "yolo11" (YOLO11s): 80 classes fixas do COCO, mais leve na CPU.
 """
 
 from __future__ import annotations
@@ -11,10 +13,9 @@ from pathlib import Path
 from typing import Dict, List, Set, Tuple
 
 import numpy as np
-from ultralytics import YOLO
+from ultralytics import YOLO, YOLOWorld
 
 # Classes do dataset COCO que podem ser seguradas na mão / colocadas em bolso ou bolsa
-# (exclui classe 0 = pessoa, móveis grandes, veículos e eletrodomésticos fixos)
 PORTABLE_COCO_CLASSES: Dict[int, str] = {
     24: "Mochila",
     25: "Guarda-chuva",
@@ -47,8 +48,31 @@ PORTABLE_COCO_CLASSES: Dict[int, str] = {
     79: "Escova",
 }
 
+# Vocabulário aberto para o YOLO-World: mapeia prompt em inglês -> rótulo em português
+WORLD_PROMPT_TO_LABEL: Dict[str, str] = {
+    # Itens pessoais (ignorados no alerta de furto)
+    "cell phone": "Celular",
+    "wallet": "Carteira",
+    "keys": "Chaves",
+    # Produtos / embalagens comuns de supermercado e objetos portáteis
+    "bottle": "Garrafa",
+    "soda can": "Lata",
+    "snack bag": "Salgadinho",
+    "chocolate bar": "Chocolate",
+    "box": "Caixa",
+    "package": "Embalagem",
+    "cup": "Copo",
+    "glasses": "Oculos",
+    "headphones": "Fones",
+    "watch": "Relogio",
+    "pen": "Caneta",
+    "book": "Livro",
+    "scissors": "Tesoura",
+    "remote control": "Controle",
+    "computer mouse": "Mouse",
+}
+
 # Itens pessoais permitidos no bolso (não disparam alerta de furto em supermercado).
-# "Carteira" e "Chaves" já ficam pré-configurados para as próximas fases (YOLO-World / Fine-tuning).
 PERSONAL_ITEM_LABELS: Set[str] = {"Celular", "Carteira", "Chaves"}
 PERSONAL_COCO_CLASS_IDS: Set[int] = {67}  # 67 = cell phone no COCO
 
@@ -79,28 +103,43 @@ class TrackedObject:
 
 
 class ObjectTracker:
-    """Executa YOLO11s (640px) com rastreamento ByteTrack mantendo o ID de cada objeto na cena."""
+    """Executa YOLO11s ou YOLO-World com rastreamento ByteTrack mantendo o ID de cada objeto."""
 
     def __init__(
         self,
-        model_path: str | Path = "models/yolo11s.pt",
-        conf_threshold: float = 0.28,
-        imgsz: int = 640,
+        model_path: str | Path = "models/yolov8s-worldv2.pt",
+        backend: str = "world",
+        conf_threshold: float = 0.25,
+        imgsz: int = 480,
         only_portable: bool = True,
         personal_labels: Set[str] | None = None,
+        world_prompts: Dict[str, str] | None = None,
     ) -> None:
-        resolved = Path(model_path)
-        resolved.parent.mkdir(parents=True, exist_ok=True)
-        self._model = YOLO(str(resolved))
+        self.backend = backend
         self.conf_threshold = conf_threshold
         self.imgsz = imgsz
         self.only_portable = only_portable
         self.personal_labels: Set[str] = (
             set(personal_labels) if personal_labels is not None else set(PERSONAL_ITEM_LABELS)
         )
-        self._allowed_classes: List[int] | None = (
-            sorted(PORTABLE_COCO_CLASSES.keys()) if only_portable else None
+        self.world_prompts = (
+            dict(world_prompts) if world_prompts is not None else dict(WORLD_PROMPT_TO_LABEL)
         )
+
+        resolved = Path(model_path)
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+
+        if backend == "world":
+            self._model = YOLOWorld(str(resolved))
+            self._prompt_list = list(self.world_prompts.keys())
+            self._model.set_classes(self._prompt_list)
+            self._allowed_classes: List[int] | None = None
+        else:
+            self._model = YOLO(str(resolved))
+            self._prompt_list = []
+            self._allowed_classes = (
+                sorted(PORTABLE_COCO_CLASSES.keys()) if only_portable else None
+            )
 
     def track(self, frame_bgr: np.ndarray) -> List[TrackedObject]:
         """Detecta e rastreia objetos no frame atual retornando IDs persistentes."""
@@ -134,17 +173,26 @@ class ObjectTracker:
 
         for i in range(len(xyxy_arr)):
             cls_id = int(cls_arr[i])
-            if not self.only_portable and cls_id == 0:
-                continue
+
+            if self.backend == "world":
+                prompt = (
+                    self._prompt_list[cls_id]
+                    if 0 <= cls_id < len(self._prompt_list)
+                    else str(names_map.get(cls_id, f"Obj_{cls_id}"))
+                )
+                label = self.world_prompts.get(prompt, prompt)
+                is_personal = label in self.personal_labels
+            else:
+                if not self.only_portable and cls_id == 0:
+                    continue
+                label = PORTABLE_COCO_CLASSES.get(
+                    cls_id, str(names_map.get(cls_id, f"Obj_{cls_id}"))
+                )
+                is_personal = (cls_id in PERSONAL_COCO_CLASS_IDS) or (
+                    label in self.personal_labels
+                )
 
             x1, y1, x2, y2 = (int(v) for v in xyxy_arr[i])
-            label = PORTABLE_COCO_CLASSES.get(
-                cls_id, str(names_map.get(cls_id, f"Obj_{cls_id}"))
-            )
-            is_personal = (cls_id in PERSONAL_COCO_CLASS_IDS) or (
-                label in self.personal_labels
-            )
-
             tracked.append(
                 TrackedObject(
                     track_id=int(id_arr[i]),

@@ -53,12 +53,18 @@ def parse_args() -> argparse.Namespace:
         help=f"Quantidade de frames por clipe (padrao: {DEFAULT_SEQ_LEN})",
     )
     parser.add_argument(
+        "--yolo-backend",
+        choices=("world", "yolo11"),
+        default="world",
+        help="Detector de objetos: 'world' (YOLO-World) ou 'yolo11' (YOLO11s)",
+    )
+    parser.add_argument(
         "--yolo-model",
         type=str,
-        default=str(PROJECT_ROOT / "models" / "yolo11s.pt"),
-        help="Caminho do modelo YOLO (padrao: models/yolo11s.pt)",
+        default=None,
+        help="Caminho opcional do modelo YOLO",
     )
-    parser.add_argument("--yolo-size", type=int, default=640, help="Resolucao YOLO (padrao: 640)")
+    parser.add_argument("--yolo-size", type=int, default=None, help="Resolucao YOLO (padrao: 480 world / 640 yolo11)")
     return parser.parse_args()
 
 
@@ -94,7 +100,13 @@ def main() -> int:
     print(" [ESPACO] Cancelar gravacao do clipe atual")
     print(" [Q / ESC] Salvar dataset .npz e encerrar\n")
 
-    tracker = ObjectTracker(model_path=args.yolo_model, imgsz=args.yolo_size)
+    yolo_model = args.yolo_model or str(
+        PROJECT_ROOT
+        / "models"
+        / ("yolov8s-worldv2.pt" if args.yolo_backend == "world" else "yolo11s.pt")
+    )
+    yolo_size = args.yolo_size or (480 if args.yolo_backend == "world" else 640)
+    tracker = ObjectTracker(model_path=yolo_model, backend=args.yolo_backend, imgsz=yolo_size)
     with (
         PoseDetector(model_path=pose_model) as pose_detector,
         WebcamStream(camera_index=0) as stream,
