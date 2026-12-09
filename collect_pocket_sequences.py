@@ -65,6 +65,8 @@ def parse_args() -> argparse.Namespace:
         help="Caminho opcional do modelo YOLO",
     )
     parser.add_argument("--yolo-size", type=int, default=None, help="Resolucao YOLO (padrao: 480 world / 640 yolo11)")
+    parser.add_argument("--device", type=str, default="auto", help="Dispositivo YOLO: auto, cuda:0 ou cpu")
+    parser.add_argument("--yolo-every", type=int, default=None, help="Executa YOLO a cada N frames")
     return parser.parse_args()
 
 
@@ -106,7 +108,14 @@ def main() -> int:
         / ("yolov8s-worldv2.pt" if args.yolo_backend == "world" else "yolo11s.pt")
     )
     yolo_size = args.yolo_size or (480 if args.yolo_backend == "world" else 640)
-    tracker = ObjectTracker(model_path=yolo_model, backend=args.yolo_backend, imgsz=yolo_size)
+    tracker = ObjectTracker(
+        model_path=yolo_model,
+        backend=args.yolo_backend,
+        imgsz=yolo_size,
+        device=args.device,
+        detect_every=args.yolo_every,
+    )
+    print(f"Aceleracao YOLO: {tracker.device_label} | Frame skipping: 1/{tracker.detect_every}")
     with (
         PoseDetector(model_path=pose_model) as pose_detector,
         WebcamStream(camera_index=0) as stream,

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Dict, List, Set, Tuple
 
 import numpy as np
+import torch
 from ultralytics import YOLO, YOLOWorld
 
 # Classes do dataset COCO que podem ser seguradas na mão / colocadas em bolso ou bolsa
@@ -114,6 +115,8 @@ class ObjectTracker:
         only_portable: bool = True,
         personal_labels: Set[str] | None = None,
         world_prompts: Dict[str, str] | None = None,
+        device: str = "auto",
+        detect_every: int | None = None,
     ) -> None:
         self.backend = backend
         self.conf_threshold = conf_threshold
@@ -125,6 +128,26 @@ class ObjectTracker:
         self.world_prompts = (
             dict(world_prompts) if world_prompts is not None else dict(WORLD_PROMPT_TO_LABEL)
         )
+
+        # Seleção automática de GPU NVIDIA (CUDA) quando disponível
+        if device == "auto":
+            self.device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        else:
+            self.device = device
+
+        if self.device.startswith("cuda") and torch.cuda.is_available():
+            self.device_label = f"GPU ({torch.cuda.get_device_name(0)})"
+        else:
+            self.device = "cpu"
+            self.device_label = "CPU"
+
+        # Frame skipping controlado: 1 (todos os frames) na GPU, 2 na CPU para manter FPS fluido
+        self.detect_every = max(
+            1,
+            int(detect_every) if detect_every is not None else (1 if self.device.startswith("cuda") else 2),
+        )
+        self._frame_counter = 0
+        self._last_tracked: List[TrackedObject] = []
 
         resolved = Path(model_path)
         resolved.parent.mkdir(parents=True, exist_ok=True)
@@ -143,6 +166,10 @@ class ObjectTracker:
 
     def track(self, frame_bgr: np.ndarray) -> List[TrackedObject]:
         """Detecta e rastreia objetos no frame atual retornando IDs persistentes."""
+        self._frame_counter += 1
+        if self.detect_every > 1 and (self._frame_counter % self.detect_every != 1) and self._last_tracked:
+            return list(self._last_tracked)
+
         results = self._model.track(
             frame_bgr,
             persist=True,
@@ -150,13 +177,16 @@ class ObjectTracker:
             conf=self.conf_threshold,
             imgsz=self.imgsz,
             classes=self._allowed_classes,
+            device=self.device,
             verbose=False,
         )
         if not results:
+            self._last_tracked = []
             return []
 
         boxes = results[0].boxes
         if boxes is None or len(boxes) == 0:
+            self._last_tracked = []
             return []
 
         xyxy_arr = boxes.xyxy.cpu().numpy().astype(np.int32)
@@ -204,4 +234,5 @@ class ObjectTracker:
                 )
             )
 
+        self._last_tracked = tracked
         return tracked

@@ -79,6 +79,18 @@ def parse_args() -> argparse.Namespace:
         help="Resolucao YOLO (padrao: 480 para world, 640 para yolo11)",
     )
     parser.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        help="Dispositivo de inferencia YOLO: 'auto' (usa GPU CUDA se disponivel), 'cuda:0' ou 'cpu'",
+    )
+    parser.add_argument(
+        "--yolo-every",
+        type=int,
+        default=None,
+        help="Executa YOLO a cada N frames (padrao: 1 na GPU, 2 na CPU)",
+    )
+    parser.add_argument(
         "--alert-personal",
         action="store_true",
         help="Se ativado, tambem alerta para itens pessoais (Celular/Carteira/Chaves)",
@@ -139,6 +151,12 @@ def main() -> int:
         backend=args.yolo_backend,
         imgsz=yolo_size,
         only_portable=not args.all_objects,
+        device=args.device,
+        detect_every=args.yolo_every,
+    )
+    print(
+        f"Aceleracao YOLO: {object_tracker.device_label} | "
+        f"Frame skipping: 1 a cada {object_tracker.detect_every} frame(s)"
     )
 
     try:
