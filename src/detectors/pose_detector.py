@@ -137,6 +137,55 @@ def enrich_body_with_hand_landmarks(
             anchor.visible = True
 
 
+def should_run_hand_landmarker(
+    body: DetectedBody,
+    objects: List,
+    has_active_memory: bool,
+    frame_idx: int,
+    idle_refresh_every: int = 8,
+) -> bool:
+    """Decide se vale a pena executar o HandLandmarker (CPU) neste frame.
+
+    Executa em 100% dos frames críticos (mão perto de objeto, carregando item ou perto do bolso)
+    e economiza CPU nos frames ociosos rodando apenas 1 vez a cada N frames.
+    """
+    if has_active_memory:
+        return True
+
+    pts = body.landmarks_px
+    torso_scale = max(
+        float(np.linalg.norm(pts[23] - pts[24])),
+        float(np.linalg.norm(pts[11] - pts[12])) * 0.68,
+        80.0,
+    )
+    pocket_trigger_dist = torso_scale * 1.25
+    obj_trigger_dist = torso_scale * 1.60
+
+    for hand in body.hands:
+        if not hand.visible:
+            continue
+        # 1. Mão próxima ou dentro de qualquer zona de bolso
+        for pocket in body.pockets:
+            if pocket.contains_point(hand.center_px, margin=int(torso_scale * 0.35)):
+                return True
+            d_pocket = float(
+                np.hypot(
+                    hand.center_px[0] - pocket.center[0],
+                    hand.center_px[1] - pocket.center[1],
+                )
+            )
+            if d_pocket <= pocket_trigger_dist:
+                return True
+
+        # 2. Mão próxima de qualquer objeto detectado pelo YOLO
+        for obj in objects:
+            if obj.distance_to_point(hand.center_px) <= obj_trigger_dist:
+                return True
+
+    # 3. Modo ocioso: atualiza estado da mão periodicamente com baixo custo de CPU
+    return idle_refresh_every > 0 and (frame_idx % idle_refresh_every == 0)
+
+
 def ensure_pose_model(model_path: Path) -> Path:
     """Baixa o modelo pose_landmarker_lite.task caso ainda não exista."""
     if not model_path.exists() or model_path.stat().st_size < 100_000:

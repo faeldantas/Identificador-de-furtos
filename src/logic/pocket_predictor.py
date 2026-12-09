@@ -222,6 +222,15 @@ class PocketTheftPredictor:
         self._last_alert_time = -999.0
         self.feature_window.clear()
 
+    def has_active_interaction(self) -> bool:
+        """Retorna True se alguma mão estiver carregando objeto, no bolso ou aguardando verificação."""
+        return any(
+            st.carrying is not None
+            or st.entered_pocket_name is not None
+            or st.pending_item is not None
+            for st in self._hand_states.values()
+        )
+
     def _register_theft_event(
         self, now: float, hand_name: str, pocket_name: str, item: CarriedItemMemory, conf: float
     ) -> None:
