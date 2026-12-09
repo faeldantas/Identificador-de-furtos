@@ -19,7 +19,11 @@ import cv2
 from src.camera import WebcamStream
 from src.detectors.hand_detector import HandDetector
 from src.detectors.object_tracker import AsyncObjectTracker, ObjectTracker
-from src.detectors.pose_detector import PoseDetector, enrich_body_with_hand_landmarks
+from src.detectors.pose_detector import (
+    PoseDetector,
+    enrich_body_with_hand_landmarks,
+    should_run_hand_landmarker,
+)
 from src.logic.hand_ml import HandMLClassifier
 from src.logic.hand_state import HandStateResult, HandStateSmoother, classify_hand_landmarks
 from src.logic.pocket_gru import PocketGRUInference
@@ -99,6 +103,11 @@ def parse_args() -> argparse.Namespace:
         "--sync",
         action="store_true",
         help="Desativa a pipeline multi-thread assincrona (forca modo sequencial)",
+    )
+    parser.add_argument(
+        "--always-fingers",
+        action="store_true",
+        help="Forca execucao do HandLandmarker em todos os frames (desativa modo inteligente sob demanda)",
     )
     parser.add_argument(
         "--alert-personal",
@@ -193,12 +202,15 @@ def main() -> int:
                 "outros objetos no bolso geram alerta quando a mao retorna vazia."
             )
             first_frame = True
+            frame_idx = 0
+            cached_hand_states: dict[str, str | None] = {}
 
             while True:
                 ok, frame = stream.read()
                 if not ok or frame is None:
                     print("Aviso: falha ao capturar frame da camera.")
                     break
+                frame_idx += 1
 
                 if current_mode == "pocket":
                     objects = (
@@ -208,16 +220,28 @@ def main() -> int:
                     )
                     body = pose_detector.detect(frame)
 
-                    # Integra os 21 pontos dos dedos (aberta/fechada) ao corpo para aumentar a precisão
+                    # Smart HandLandmarker: roda os 21 pontos sob demanda (perto de objeto/bolso/carga)
                     if body is not None and not args.no_fingers:
-                        det_hands = hand_detector.detect(frame)
-                        hand_smoother.reset_missing(len(det_hands))
-                        det_states = []
-                        for h_idx, h_obj in enumerate(det_hands):
-                            geo_st = classify_hand_landmarks(h_obj.landmarks_px)
-                            sm_st = hand_smoother.update(h_idx, geo_st)
-                            det_states.append(sm_st.state)
-                        enrich_body_with_hand_landmarks(body, det_hands, det_states)
+                        run_hands = args.always_fingers or should_run_hand_landmarker(
+                            body=body,
+                            objects=objects,
+                            has_active_memory=pocket_predictor.has_active_interaction(),
+                            frame_idx=frame_idx,
+                        )
+                        if run_hands:
+                            det_hands = hand_detector.detect(frame)
+                            hand_smoother.reset_missing(len(det_hands))
+                            det_states = []
+                            for h_idx, h_obj in enumerate(det_hands):
+                                geo_st = classify_hand_landmarks(h_obj.landmarks_px)
+                                sm_st = hand_smoother.update(h_idx, geo_st)
+                                det_states.append(sm_st.state)
+                            enrich_body_with_hand_landmarks(body, det_hands, det_states)
+                            for h_anc in body.hands:
+                                cached_hand_states[h_anc.name] = h_anc.hand_state
+                        else:
+                            for h_anc in body.hands:
+                                h_anc.hand_state = cached_hand_states.get(h_anc.name)
 
                     pred = pocket_predictor.update(body, objects)
                     gru_prob = (
